@@ -1,0 +1,616 @@
+import re
+from copy import copy
+
+from django.core.exceptions import (
+    ImproperlyConfigured,
+    PermissionDenied,
+    ValidationError,
+)
+from django.db import IntegrityError, connection, models, transaction
+from django.utils import timezone
+
+from .idempotency import (
+    IdempotencyInputError,
+    fingerprint_for_retry,
+    fingerprint_new_request,
+    principal_key_for_admin,
+    validate_idempotency_token,
+)
+from .models import (
+    Category,
+    InventoryActorType,
+    InventorySource,
+    InventoryTransaction,
+    InventoryTransactionType,
+    Product,
+)
+
+
+def _apply_stock_change_with_ledger(
+    *,
+    product,
+    expected_previous_stock,
+    new_stock,
+    transaction_type,
+    quantity,
+    reason,
+    actor,
+    actor_type,
+    source,
+    order=None,
+    principal_key=None,
+    idempotency_key=None,
+    fingerprint_version=None,
+    request_fingerprint=None,
+    fingerprint_payload=None,
+):
+    using = product._state.db
+    if product._state.adding or product.pk is None or using is None:
+        raise ValidationError(
+            {"product": "A saved product in the active transaction is required."}
+        )
+    if not transaction.get_connection(using).in_atomic_block:
+        raise RuntimeError(
+            "Stock changes and inventory transactions must be atomic."
+        )
+
+    try:
+        transaction_type = InventoryTransactionType(transaction_type)
+        actor_type = InventoryActorType(actor_type)
+        source = InventorySource(source)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(
+            {"transaction_type": "Unsupported stock transaction metadata."}
+        ) from exc
+
+    for field, value, minimum in (
+        ("expected_previous_stock", expected_previous_stock, 0),
+        ("new_stock", new_stock, 0),
+        ("quantity", quantity, 1),
+    ):
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or value < minimum
+        ):
+            raise ValidationError(
+                {field: f"Must be an integer greater than or equal to {minimum}."}
+            )
+    if product.stock_quantity != expected_previous_stock:
+        raise ValidationError(
+            {
+                "stock_quantity": (
+                    "The product stock changed before this adjustment."
+                )
+            }
+        )
+
+    if transaction_type == InventoryTransactionType.STOCK_IN:
+        valid_arithmetic = new_stock == expected_previous_stock + quantity
+    elif transaction_type == InventoryTransactionType.STOCK_OUT:
+        valid_arithmetic = (
+            expected_previous_stock >= quantity
+            and new_stock == expected_previous_stock - quantity
+        )
+    elif transaction_type == InventoryTransactionType.ADMIN_ADJUSTMENT:
+        valid_arithmetic = (
+            new_stock != expected_previous_stock
+            and quantity == abs(new_stock - expected_previous_stock)
+        )
+    else:
+        valid_arithmetic = False
+    if not valid_arithmetic:
+        raise ValidationError(
+            {
+                "quantity": (
+                    "The quantity and stock values do not form a valid "
+                    "adjustment."
+                )
+            }
+        )
+
+    idempotency_values = (
+        principal_key,
+        idempotency_key,
+        fingerprint_version,
+        request_fingerprint,
+    )
+    if source == InventorySource.PRODUCT_CREATE:
+        if (
+            not getattr(actor, "is_authenticated", False)
+            or not actor.has_perm("products.add_product")
+        ):
+            raise PermissionDenied("You do not have permission to add products.")
+        if (
+            transaction_type != InventoryTransactionType.STOCK_IN
+            or actor_type != InventoryActorType.ADMIN
+            or order is not None
+            or any(value is not None for value in idempotency_values)
+        ):
+            raise ValidationError(
+                {"source": "Invalid product-creation stock transaction metadata."}
+            )
+    elif source == InventorySource.ADMIN_STOCK_ADJUSTMENT:
+        expected_principal_key = principal_key_for_admin(actor=actor)
+        if actor_type != InventoryActorType.ADMIN or order is not None:
+            raise ValidationError(
+                {"source": "Invalid admin stock-adjustment transaction metadata."}
+            )
+        if principal_key != expected_principal_key:
+            raise ValidationError(
+                {"principal_key": "The principal key does not match the actor."}
+            )
+        if any(value is None for value in idempotency_values):
+            raise ValidationError(
+                {"idempotency_key": "All idempotency fields are required."}
+            )
+        if (
+            isinstance(fingerprint_version, bool)
+            or not isinstance(fingerprint_version, int)
+        ):
+            raise ValidationError(
+                {"fingerprint_version": "The fingerprint version must be an integer."}
+            )
+        if not isinstance(idempotency_key, bytes):
+            raise ValidationError(
+                {"idempotency_key": "The idempotency key must be validated bytes."}
+            )
+        try:
+            validated_key = validate_idempotency_token(
+                idempotency_key.decode("ascii")
+            )
+        except (UnicodeDecodeError, IdempotencyInputError) as exc:
+            raise ValidationError({"idempotency_key": str(exc)}) from exc
+        if validated_key != idempotency_key:
+            raise ValidationError(
+                {"idempotency_key": "The idempotency key is not canonical."}
+            )
+
+        expected_payload = {
+            "product_id": product.pk,
+            "transaction_type": transaction_type.value,
+            "reason": reason,
+        }
+        if transaction_type == InventoryTransactionType.ADMIN_ADJUSTMENT:
+            expected_payload["actual_stock"] = new_stock
+        else:
+            expected_payload["quantity"] = quantity
+        if fingerprint_payload != expected_payload:
+            raise ValidationError(
+                {
+                    "request_fingerprint": (
+                        "The fingerprint payload does not match the adjustment."
+                    )
+                }
+            )
+        expected_version, expected_fingerprint = fingerprint_new_request(
+            payload=expected_payload
+        )
+        if (
+            fingerprint_version != expected_version
+            or request_fingerprint != expected_fingerprint
+        ):
+            raise ValidationError(
+                {"request_fingerprint": "The request fingerprint is invalid."}
+            )
+    else:
+        raise ValidationError(
+            {"source": "This stock source is not supported by this operation."}
+        )
+
+    updated_at = timezone.now()
+    product_candidate = copy(product)
+    product_candidate.stock_quantity = new_stock
+    product_candidate.updated_at = updated_at
+    product_candidate.full_clean()
+
+    inventory_transaction = InventoryTransaction(
+        product=product,
+        transaction_type=transaction_type,
+        quantity=quantity,
+        previous_stock=expected_previous_stock,
+        new_stock=new_stock,
+        reason=reason,
+        actor=actor,
+        actor_type=actor_type,
+        source=source,
+        order=order,
+        principal_key=principal_key,
+        idempotency_key=idempotency_key,
+        fingerprint_version=fingerprint_version,
+        request_fingerprint=request_fingerprint,
+    )
+    inventory_transaction._state.db = using
+    inventory_transaction.full_clean()
+
+    with transaction.atomic(using=using):
+        updated_count = models.QuerySet.update(
+            Product.objects.db_manager(using).filter(
+                pk=product.pk,
+                stock_quantity=expected_previous_stock,
+            ),
+            stock_quantity=new_stock,
+            updated_at=updated_at,
+        )
+        if updated_count != 1:
+            raise ValidationError(
+                {
+                    "stock_quantity": (
+                        "Product stock changed before the adjustment could "
+                        "be applied."
+                    )
+                }
+            )
+        inventory_transaction.save(using=using)
+
+    product.stock_quantity = new_stock
+    product.updated_at = updated_at
+    return inventory_transaction
+
+
+@transaction.atomic
+def create_product(*, validated_data, actor):
+    if (
+        not getattr(actor, "is_authenticated", False)
+        or not actor.has_perm("products.add_product")
+    ):
+        raise PermissionDenied("You do not have permission to add products.")
+
+    product_data = dict(validated_data)
+    initial_stock = product_data.pop("initial_stock", 0)
+
+    if "stock_quantity" in product_data:
+        raise ValidationError(
+            {"stock_quantity": "Stock must be set through the inventory workflow."}
+        )
+
+    untrusted_fields = {
+        "actor",
+        "actor_type",
+        "source",
+        "transaction_type",
+        "order",
+        "quantity",
+        "previous_stock",
+        "new_stock",
+        "reason",
+        "principal_key",
+        "idempotency_key",
+        "fingerprint_version",
+        "request_fingerprint",
+    }
+    supplied_untrusted_fields = untrusted_fields.intersection(product_data)
+    if supplied_untrusted_fields:
+        raise ValidationError(
+            {
+                field: ["This field is controlled by the product service."]
+                for field in sorted(supplied_untrusted_fields)
+            }
+        )
+
+    if (
+        isinstance(initial_stock, bool)
+        or not isinstance(initial_stock, int)
+        or initial_stock < 0
+    ):
+        raise ValidationError(
+            {"initial_stock": "Initial stock must be a non-negative integer."}
+        )
+
+    category_value = product_data.get("category")
+    category_id = getattr(category_value, "pk", category_value)
+    if category_id is None:
+        raise ValidationError({"category": "A category is required."})
+    try:
+        product_data["category"] = Category.objects.select_for_update().get(
+            pk=category_id,
+            is_active=True,
+        )
+    except Category.DoesNotExist as exc:
+        raise ValidationError(
+            {"category": "The selected category does not exist or is inactive."}
+        ) from exc
+
+    product = Product(**product_data, stock_quantity=0)
+    product.save()
+
+    if initial_stock > 0:
+        _apply_stock_change_with_ledger(
+            product=product,
+            expected_previous_stock=0,
+            new_stock=initial_stock,
+            transaction_type=InventoryTransactionType.STOCK_IN,
+            quantity=initial_stock,
+            reason="Initial product stock",
+            actor=actor,
+            actor_type=InventoryActorType.ADMIN,
+            source=InventorySource.PRODUCT_CREATE,
+        )
+
+    return product
+
+
+_STOCK_ADJUSTMENT_TYPES = {
+    InventoryTransactionType.STOCK_IN,
+    InventoryTransactionType.STOCK_OUT,
+    InventoryTransactionType.ADMIN_ADJUSTMENT,
+}
+
+
+class IdempotencyConflict(Exception):
+    """Raised when an idempotency key is reused for a different request."""
+
+
+def _is_idempotency_unique_violation(error):
+    if connection.vendor != "mysql":
+        return False
+
+    cause = error.__cause__
+    error_args = getattr(cause, "args", ())
+    if not error_args or error_args[0] != 1062:
+        return False
+
+    key_match = re.search(
+        r"\bfor key\s+(['`\"])(.*?)\1",
+        str(cause),
+        re.IGNORECASE,
+    )
+    if key_match is None:
+        return False
+    key_reference = key_match.group(2).strip()
+    key_name = key_reference.rsplit(".", 1)[-1].strip("'`\"")
+    return key_name == "inv_tx_product_idempotency_unique"
+
+
+def _validate_stock_adjustment_input(
+    *,
+    transaction_type,
+    reason,
+    quantity,
+    actual_stock,
+):
+    if not isinstance(transaction_type, str):
+        raise ValidationError(
+            {"transaction_type": "Unsupported stock adjustment type."}
+        )
+    if transaction_type not in _STOCK_ADJUSTMENT_TYPES:
+        raise ValidationError(
+            {"transaction_type": "Unsupported stock adjustment type."}
+        )
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValidationError({"reason": "A reason is required."})
+
+    if transaction_type == InventoryTransactionType.ADMIN_ADJUSTMENT:
+        if quantity is not None:
+            raise ValidationError(
+                {"quantity": "Use actual_stock for ADMIN_ADJUSTMENT."}
+            )
+        if (
+            isinstance(actual_stock, bool)
+            or not isinstance(actual_stock, int)
+            or actual_stock < 0
+        ):
+            raise ValidationError(
+                {"actual_stock": "Must be a non-negative integer."}
+            )
+        return
+
+    if actual_stock is not None:
+        raise ValidationError(
+            {"actual_stock": "Only ADMIN_ADJUSTMENT accepts actual_stock."}
+        )
+    if (
+        isinstance(quantity, bool)
+        or not isinstance(quantity, int)
+        or quantity <= 0
+    ):
+        raise ValidationError(
+            {"quantity": "Must be a positive integer."}
+        )
+
+
+def _return_existing_admin_transaction(
+    *,
+    existing_transaction,
+    fingerprint_payload,
+):
+    incoming_fingerprint = fingerprint_for_retry(
+        payload=fingerprint_payload,
+        stored_fingerprint_version=existing_transaction.fingerprint_version,
+    )
+    if incoming_fingerprint != existing_transaction.request_fingerprint:
+        raise IdempotencyConflict(
+            "The idempotency key was already used for a different request."
+        )
+    return existing_transaction
+
+
+@transaction.atomic(durable=True)
+def _adjust_stock_for_admin_atomically(
+    *,
+    product_id,
+    transaction_type,
+    reason,
+    actor,
+    principal_key,
+    idempotency_key,
+    fingerprint_payload,
+    quantity,
+    actual_stock,
+):
+    product = Product.objects.select_for_update().get(pk=product_id)
+    existing_transaction = (
+        InventoryTransaction.objects.select_for_update()
+        .filter(
+            product_id=product_id,
+            principal_key=principal_key,
+            idempotency_key=idempotency_key,
+        )
+        .first()
+    )
+    if existing_transaction is not None:
+        return _return_existing_admin_transaction(
+            existing_transaction=existing_transaction,
+            fingerprint_payload=fingerprint_payload,
+        )
+
+    fingerprint_version, request_fingerprint = fingerprint_new_request(
+        payload=fingerprint_payload
+    )
+    previous_stock = product.stock_quantity
+    if transaction_type == InventoryTransactionType.STOCK_IN:
+        transaction_quantity = quantity
+        new_stock = previous_stock + quantity
+    elif transaction_type == InventoryTransactionType.STOCK_OUT:
+        transaction_quantity = quantity
+        new_stock = previous_stock - quantity
+        if new_stock < 0:
+            raise ValidationError(
+                {"quantity": "Stock cannot be reduced below zero."}
+            )
+    else:
+        difference = actual_stock - previous_stock
+        if difference == 0:
+            raise ValidationError(
+                {"actual_stock": "Stock is already at the supplied value."}
+            )
+        transaction_quantity = abs(difference)
+        new_stock = actual_stock
+
+    return _apply_stock_change_with_ledger(
+        product=product,
+        expected_previous_stock=previous_stock,
+        new_stock=new_stock,
+        transaction_type=transaction_type,
+        quantity=transaction_quantity,
+        reason=reason,
+        actor=actor,
+        actor_type=InventoryActorType.ADMIN,
+        source=InventorySource.ADMIN_STOCK_ADJUSTMENT,
+        principal_key=principal_key,
+        idempotency_key=idempotency_key,
+        fingerprint_version=fingerprint_version,
+        request_fingerprint=request_fingerprint,
+        fingerprint_payload=fingerprint_payload,
+    )
+
+
+@transaction.atomic(durable=True)
+def _get_admin_idempotency_race_winner(
+    *,
+    product_id,
+    principal_key,
+    idempotency_key,
+):
+    return (
+        InventoryTransaction.objects.select_for_update()
+        .filter(
+            product_id=product_id,
+            principal_key=principal_key,
+            idempotency_key=idempotency_key,
+        )
+        .first()
+    )
+
+
+def adjust_stock_for_admin(
+    *,
+    product_id,
+    transaction_type,
+    reason,
+    actor,
+    idempotency_token,
+    quantity=None,
+    actual_stock=None,
+):
+    principal_key = principal_key_for_admin(actor=actor)
+    _validate_stock_adjustment_input(
+        transaction_type=transaction_type,
+        reason=reason,
+        quantity=quantity,
+        actual_stock=actual_stock,
+    )
+    if (
+        isinstance(product_id, bool)
+        or not isinstance(product_id, int)
+        or product_id <= 0
+    ):
+        raise ValidationError(
+            {"product_id": "Must be a positive integer."}
+        )
+
+    try:
+        transaction_type = InventoryTransactionType(transaction_type)
+    except ValueError as exc:
+        raise ValidationError(
+            {"transaction_type": "Unsupported stock adjustment type."}
+        ) from exc
+
+    try:
+        idempotency_key = validate_idempotency_token(idempotency_token)
+    except IdempotencyInputError as exc:
+        raise ValidationError({"idempotency_key": str(exc)}) from exc
+    fingerprint_payload = {
+        "product_id": product_id,
+        "transaction_type": transaction_type.value,
+        "reason": reason,
+    }
+    if transaction_type == InventoryTransactionType.ADMIN_ADJUSTMENT:
+        fingerprint_payload["actual_stock"] = actual_stock
+    else:
+        fingerprint_payload["quantity"] = quantity
+
+    try:
+        return _adjust_stock_for_admin_atomically(
+            product_id=product_id,
+            transaction_type=transaction_type,
+            reason=reason,
+            actor=actor,
+            principal_key=principal_key,
+            idempotency_key=idempotency_key,
+            fingerprint_payload=fingerprint_payload,
+            quantity=quantity,
+            actual_stock=actual_stock,
+        )
+    except IntegrityError as integrity_error:
+        if not _is_idempotency_unique_violation(integrity_error):
+            raise
+        winning_transaction = _get_admin_idempotency_race_winner(
+            product_id=product_id,
+            principal_key=principal_key,
+            idempotency_key=idempotency_key,
+        )
+        if winning_transaction is None:
+            raise
+        return _return_existing_admin_transaction(
+            existing_transaction=winning_transaction,
+            fingerprint_payload=fingerprint_payload,
+        )
+
+
+def adjust_stock_for_system(
+    *,
+    product_id,
+    transaction_type,
+    reason,
+    quantity=None,
+    actual_stock=None,
+    idempotency_token=None,
+):
+    _validate_stock_adjustment_input(
+        transaction_type=transaction_type,
+        reason=reason,
+        quantity=quantity,
+        actual_stock=actual_stock,
+    )
+    if idempotency_token is not None and (
+        not isinstance(idempotency_token, str) or not idempotency_token.strip()
+    ):
+        raise ValidationError(
+            {"idempotency_key": "The idempotency token must not be empty."}
+        )
+
+    raise ImproperlyConfigured(
+        "SYSTEM stock adjustment is disabled until a trusted backend caller "
+        "and server-side idempotency infrastructure are implemented."
+    )
