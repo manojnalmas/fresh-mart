@@ -102,6 +102,9 @@ DATABASES = {
         'PASSWORD': os.environ['DB_PASSWORD'],
         'HOST': os.getenv('DB_HOST', 'localhost'),
         'PORT': os.getenv('DB_PORT', '3306'),
+        'TEST': {
+            'NAME': 'fresh_mart_test_db',
+        },
     }
 }
 

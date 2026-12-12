@@ -199,6 +199,12 @@ body {
     font-size: 60px;
 }
 
+.product-image img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+}
+
 .product-card h3 {
     padding: 15px;
     font-size: 18px;

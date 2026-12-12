@@ -48,6 +48,14 @@ class ProductSerializer(StrictModelSerializer):
     category = serializers.PrimaryKeyRelatedField(
         queryset=Category.objects.filter(is_active=True)
     )
+    category_name = serializers.CharField(
+        source="category.name",
+        read_only=True,
+    )
+    category_slug = serializers.SlugField(
+        source="category.slug",
+        read_only=True,
+    )
     price = serializers.DecimalField(
         max_digits=10,
         decimal_places=2,
@@ -80,6 +88,8 @@ class ProductSerializer(StrictModelSerializer):
             "description",
             "sku",
             "category",
+            "category_name",
+            "category_slug",
             "price",
             "original_price",
             "stock_quantity",
@@ -92,6 +102,8 @@ class ProductSerializer(StrictModelSerializer):
         )
         read_only_fields = (
             "id",
+            "category_name",
+            "category_slug",
             "stock_quantity",
             "created_at",
             "updated_at",

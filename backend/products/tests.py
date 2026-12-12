@@ -1,11 +1,14 @@
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+from io import StringIO
 from threading import Barrier
 from types import SimpleNamespace
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import AnonymousUser, Permission
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.db import close_old_connections, connection, connections, transaction
 from django.db.models.signals import post_save
 from django.test import SimpleTestCase, TestCase, TransactionTestCase
@@ -475,6 +478,154 @@ class CreateProductTests(TestCase):
                 reason="Initial product stock",
             ).exists()
         )
+
+
+class SeedSampleProductsCommandTests(TestCase):
+    expected_products = (
+        ("Fresh Apples", Decimal("3.99"), "fruits"),
+        ("Fresh Oranges", Decimal("4.49"), "fruits"),
+        ("Bananas", Decimal("2.49"), "fruits"),
+        ("Strawberries", Decimal("5.99"), "fruits"),
+        ("Blueberries", Decimal("6.99"), "fruits"),
+        ("Watermelon", Decimal("7.99"), "fruits"),
+        ("Organic Lettuce", Decimal("2.49"), "vegetables"),
+        ("Carrots", Decimal("1.99"), "vegetables"),
+        ("Broccoli", Decimal("2.99"), "vegetables"),
+        ("Bell Peppers", Decimal("3.49"), "vegetables"),
+        ("Tomatoes", Decimal("2.79"), "vegetables"),
+        ("Potatoes", Decimal("1.79"), "vegetables"),
+        ("Milk (1L)", Decimal("3.49"), "dairy"),
+        ("Cheddar Cheese", Decimal("5.99"), "dairy"),
+        ("Yogurt", Decimal("2.49"), "dairy"),
+        ("Butter", Decimal("4.99"), "dairy"),
+        ("Eggs (12pc)", Decimal("3.99"), "dairy"),
+        ("Cream", Decimal("3.79"), "dairy"),
+        ("Bread", Decimal("2.49"), "pantry"),
+        ("Pasta", Decimal("1.99"), "pantry"),
+        ("Rice", Decimal("2.99"), "pantry"),
+        ("Olive Oil", Decimal("8.99"), "pantry"),
+        ("Cereal", Decimal("3.49"), "pantry"),
+        ("Coffee", Decimal("9.99"), "pantry"),
+    )
+
+    def setUp(self):
+        user_model = get_user_model()
+        self.admin = user_model.objects.create_user(
+            email="sample-seed-admin@example.com",
+            password="test-password",
+        )
+        self.admin.is_staff = True
+        self.admin.save(update_fields=("is_staff",))
+        permission = Permission.objects.get(
+            codename="add_product",
+            content_type__app_label="products",
+        )
+        self.admin.user_permissions.add(permission)
+
+    def run_seed(self, *, actor_email=None):
+        output = StringIO()
+        call_command(
+            "seed_sample_products",
+            actor_email=actor_email or self.admin.email,
+            stdout=output,
+        )
+        return output.getvalue()
+
+    def test_seed_creates_exact_products_with_zero_stock(self):
+        output = self.run_seed()
+
+        self.assertEqual(
+            set(Category.objects.values_list("name", "slug")),
+            {
+                ("Fruits", "fruits"),
+                ("Vegetables", "vegetables"),
+                ("Dairy", "dairy"),
+                ("Pantry", "pantry"),
+            },
+        )
+        self.assertEqual(
+            set(
+                Product.objects.values_list(
+                    "name",
+                    "price",
+                    "category__slug",
+                )
+            ),
+            set(self.expected_products),
+        )
+        self.assertEqual(Product.objects.count(), 24)
+        self.assertEqual(
+            Product.objects.filter(stock_quantity=0).count(),
+            24,
+        )
+        self.assertFalse(InventoryTransaction.objects.exists())
+        self.assertIn("24 created, 0 skipped", output)
+
+    def test_rerun_skips_without_overwriting_existing_product_data(self):
+        self.run_seed()
+        product = Product.objects.get(slug="fruits-fresh-apples")
+        product.price = Decimal("17.25")
+        product.description = "Keep this existing value."
+        product.save(update_fields=("price", "description"))
+
+        output = self.run_seed()
+
+        product.refresh_from_db()
+        self.assertEqual(product.price, Decimal("17.25"))
+        self.assertEqual(product.description, "Keep this existing value.")
+        self.assertEqual(Product.objects.count(), 24)
+        self.assertIn("0 created, 24 skipped", output)
+
+    def test_identifier_conflict_rolls_back_all_new_seed_records(self):
+        category = Category.objects.create(name="Fruits", slug="fruits")
+        conflicting_product = Product.objects.create(
+            name="Unrelated Product",
+            slug="fruits-fresh-oranges",
+            sku="UNRELATED-SKU",
+            category=category,
+            price=Decimal("2.00"),
+        )
+
+        with self.assertRaisesMessage(CommandError, "Product name/slug/SKU conflict"):
+            self.run_seed()
+
+        self.assertEqual(
+            list(Category.objects.values_list("slug", flat=True)),
+            ["fruits"],
+        )
+        self.assertEqual(
+            list(Product.objects.values_list("pk", flat=True)),
+            [conflicting_product.pk],
+        )
+
+    def test_inactive_category_is_not_activated_or_overwritten(self):
+        category = Category.objects.create(
+            name="Fruits",
+            slug="fruits",
+            is_active=False,
+        )
+
+        with self.assertRaisesMessage(CommandError, "exists but is inactive"):
+            self.run_seed()
+
+        category.refresh_from_db()
+        self.assertFalse(category.is_active)
+        self.assertEqual(Category.objects.count(), 1)
+        self.assertFalse(Product.objects.exists())
+
+    def test_actor_must_have_product_creation_permission(self):
+        unauthorized_user = get_user_model().objects.create_user(
+            email="sample-seed-unauthorized@example.com",
+            password="test-password",
+        )
+        unauthorized_user.is_staff = True
+        unauthorized_user.save(update_fields=("is_staff",))
+
+        with self.assertRaisesMessage(CommandError, "active, staff"):
+            self.run_seed(actor_email=unauthorized_user.email)
+
+        self.assertFalse(Category.objects.exists())
+        self.assertFalse(Product.objects.exists())
 
 
 class AdjustStockForAdminTests(TestCase):
@@ -1732,6 +1883,38 @@ class ProductAPIViewTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data["slug"], product.slug)
+
+    def test_product_responses_include_category_name_and_slug(self):
+        product = self.create_product_record(slug="api-category-fields-product")
+
+        list_response = self.client.get(reverse("products:product-list"))
+        detail_response = self.client.get(
+            reverse(
+                "products:product-detail",
+                kwargs={"slug": product.slug},
+            )
+        )
+
+        for response in (list_response, detail_response):
+            with self.subTest(status=response.status_code):
+                self.assertEqual(response.status_code, 200)
+                product_data = (
+                    response.data[0]
+                    if isinstance(response.data, list)
+                    else response.data
+                )
+                self.assertEqual(
+                    product_data["category"],
+                    self.active_category.pk,
+                )
+                self.assertEqual(
+                    product_data["category_name"],
+                    self.active_category.name,
+                )
+                self.assertEqual(
+                    product_data["category_slug"],
+                    self.active_category.slug,
+                )
 
     def test_product_detail_hides_inactive_product(self):
         product = self.create_product_record(

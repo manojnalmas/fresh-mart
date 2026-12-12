@@ -39,16 +39,16 @@
                 <div class="search-bar">
                     <div class="search-input">
                         <span class="search-icon">🔍</span>
-                        <input type="text" id="searchInput" placeholder="Search products by name..." oninput="searchProducts(this.value)">
+                        <input type="text" id="searchInput" placeholder="Search products by name...">
                     </div>
                 </div>
                 <h3>Filter by Category</h3>
                 <div class="category-buttons">
-                    <button class="category-btn active" onclick="filterCategory('all', this)">All</button>
-                    <button class="category-btn" onclick="filterCategory('fruits', this)">Fruits</button>
-                    <button class="category-btn" onclick="filterCategory('vegetables', this)">Vegetables</button>
-                    <button class="category-btn" onclick="filterCategory('dairy', this)">Dairy</button>
-                    <button class="category-btn" onclick="filterCategory('pantry', this)">Pantry</button>
+                    <button class="category-btn active" data-category="all">All</button>
+                    <button class="category-btn" data-category="fruits">Fruits</button>
+                    <button class="category-btn" data-category="vegetables">Vegetables</button>
+                    <button class="category-btn" data-category="dairy">Dairy</button>
+                    <button class="category-btn" data-category="pantry">Pantry</button>
                 </div>
             </div>
 
