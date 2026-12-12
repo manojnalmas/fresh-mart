@@ -1,0 +1,23 @@
+﻿# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Python virtual environments
+venv/
+.venv/
+backend/venv/
+
+# Python generated files
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Django generated files
+staticfiles/
+media/
+*.log
+
+# Test and cache files
+.pytest_cache/
+.coverage
