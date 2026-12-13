@@ -9,11 +9,13 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from . import services
-from .models import DeliveryAddress
+from .models import DeliveryAddress, Order
 from .serializers import (
     CheckoutOrderResponseSerializer,
     CheckoutRequestSerializer,
     DeliveryAddressSerializer,
+    OrderDetailSerializer,
+    OrderHistorySerializer,
 )
 
 
@@ -58,6 +60,26 @@ class CheckoutAPIView(AuthenticatedDeliveryAddressAPIView):
             CheckoutOrderResponseSerializer(order).data,
             status=status.HTTP_201_CREATED,
         )
+
+
+class OrderHistoryAPIView(AuthenticatedDeliveryAddressAPIView):
+    def get(self, request):
+        orders = Order.objects.filter(
+            customer=request.user,
+        ).order_by("-created_at", "-pk")
+        serializer = OrderHistorySerializer(orders, many=True)
+        return Response(serializer.data)
+
+
+class OrderDetailAPIView(AuthenticatedDeliveryAddressAPIView):
+    def get(self, request, pk):
+        order = get_object_or_404(
+            Order.objects.filter(
+                customer=request.user,
+            ).prefetch_related("items"),
+            pk=pk,
+        )
+        return Response(OrderDetailSerializer(order).data)
 
 
 class DeliveryAddressListCreateView(AuthenticatedDeliveryAddressAPIView):

@@ -149,3 +149,67 @@ class CheckoutOrderResponseSerializer(serializers.ModelSerializer):
             "total_amount",
         )
         read_only_fields = fields
+
+
+class OrderHistorySerializer(serializers.ModelSerializer):
+    subtotal = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+    shipping_amount = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+    tax_amount = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+    discount_amount = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+    total_amount = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+
+    class Meta:
+        model = Order
+        fields = (
+            "id",
+            "order_number",
+            "order_status",
+            "payment_method",
+            "payment_status",
+            "subtotal",
+            "shipping_amount",
+            "tax_amount",
+            "discount_amount",
+            "total_amount",
+            "created_at",
+        )
+        read_only_fields = fields
+
+
+class OrderDetailSerializer(OrderHistorySerializer):
+    items = CheckoutOrderItemSerializer(many=True, read_only=True)
+
+    class Meta(OrderHistorySerializer.Meta):
+        fields = OrderHistorySerializer.Meta.fields + (
+            "items",
+            "delivery_recipient_name",
+            "delivery_phone_number",
+            "delivery_address_line1",
+            "delivery_address_line2",
+            "delivery_city",
+            "delivery_state",
+            "delivery_postal_code",
+            "delivery_country",
+            "delivery_landmark",
+        )
+        read_only_fields = fields

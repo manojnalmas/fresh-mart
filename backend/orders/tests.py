@@ -791,6 +791,54 @@ class CheckoutAPITests(TestCase):
             **headers,
         )
 
+    def create_order_for_customer(
+        self,
+        customer=None,
+        *,
+        address=None,
+        product=None,
+        quantity=1,
+    ):
+        customer = customer or self.customer
+        product = product or self.apples
+        if address is None:
+            if customer == self.customer:
+                address = self.address
+            else:
+                address = self.create_address(
+                    user=customer,
+                    suffix=f"customer-{customer.pk}",
+                )
+
+        add_cart_item(
+            user=customer,
+            product_id=product.pk,
+            quantity=quantity,
+        )
+        client = (
+            self.client
+            if customer == self.customer
+            else self.authenticated_client(customer)
+        )
+        response = self.post_checkout(
+            client=client,
+            address=address,
+            idempotency_key=(
+                f"order-history-test-{customer.pk}-{Order.objects.count()}"
+            ),
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        return Order.objects.get(pk=response.data["id"])
+
+    def order_history_url(self):
+        return reverse("orders_checkout:order-history")
+
+    def order_detail_url(self, order_id):
+        return reverse(
+            "orders_checkout:order-detail",
+            kwargs={"pk": order_id},
+        )
+
     def test_checkout_requires_authentication(self):
         client = APIClient()
         client.get("/api/v1/auth/csrf/")
@@ -1003,6 +1051,228 @@ class CheckoutAPITests(TestCase):
         self.assertFalse(
             CartItem.objects.filter(cart__user=self.customer).exists()
         )
+
+    def test_order_history_requires_authentication(self):
+        client = APIClient()
+        client.get("/api/v1/auth/csrf/")
+
+        response = client.get(self.order_history_url())
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_order_detail_requires_authentication(self):
+        order = self.create_order_for_customer()
+        client = APIClient()
+        client.get("/api/v1/auth/csrf/")
+
+        response = client.get(self.order_detail_url(order.pk))
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_authenticated_customer_can_get_order_history(self):
+        self.create_order_for_customer()
+
+        response = self.client.get(self.order_history_url())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.data), 1)
+
+    def test_empty_order_history_returns_an_empty_list(self):
+        response = self.client.get(self.order_history_url())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, [])
+
+    def test_order_history_contains_only_the_customers_orders(self):
+        own_order = self.create_order_for_customer()
+        self.create_order_for_customer(self.other_customer)
+
+        response = self.client.get(self.order_history_url())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [order["id"] for order in response.data],
+            [own_order.pk],
+        )
+
+    def test_order_history_is_newest_first(self):
+        older_order = self.create_order_for_customer()
+        newer_order = self.create_order_for_customer()
+        older_time = timezone.now() - timedelta(days=2)
+        newer_time = timezone.now() - timedelta(days=1)
+        Order.objects.filter(pk=older_order.pk).update(
+            created_at=older_time,
+        )
+        Order.objects.filter(pk=newer_order.pk).update(
+            created_at=newer_time,
+        )
+
+        response = self.client.get(self.order_history_url())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [order["id"] for order in response.data],
+            [newer_order.pk, older_order.pk],
+        )
+
+    def test_order_history_uses_descending_primary_key_for_timestamp_ties(self):
+        first_order = self.create_order_for_customer()
+        second_order = self.create_order_for_customer()
+        same_time = timezone.now() - timedelta(days=1)
+        Order.objects.filter(
+            pk__in=(first_order.pk, second_order.pk),
+        ).update(created_at=same_time)
+
+        response = self.client.get(self.order_history_url())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [order["id"] for order in response.data],
+            sorted(
+                (first_order.pk, second_order.pk),
+                reverse=True,
+            ),
+        )
+
+    def test_customer_can_retrieve_their_order_details(self):
+        order = self.create_order_for_customer()
+
+        response = self.client.get(self.order_detail_url(order.pk))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["id"], order.pk)
+        self.assertEqual(response.data["order_number"], order.order_number)
+
+    def test_customer_gets_not_found_for_another_customers_order(self):
+        other_order = self.create_order_for_customer(self.other_customer)
+
+        response = self.client.get(self.order_detail_url(other_order.pk))
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_customer_gets_not_found_for_a_nonexistent_order(self):
+        largest_order_id = (
+            Order.objects.order_by("-pk")
+            .values_list("pk", flat=True)
+            .first()
+            or 0
+        )
+
+        response = self.client.get(
+            self.order_detail_url(largest_order_id + 1)
+        )
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_order_detail_contains_item_snapshots_and_monetary_totals(self):
+        order = self.create_order_for_customer(quantity=2)
+
+        response = self.client.get(self.order_detail_url(order.pk))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.data["items"],
+            [
+                {
+                    "product_id": self.apples.pk,
+                    "product_name": "Fresh Apples",
+                    "product_sku": "CHECKOUT-API-APPLE",
+                    "unit_price": "100.00",
+                    "quantity": 2,
+                    "line_total": "200.00",
+                }
+            ],
+        )
+        self.assertEqual(response.data["subtotal"], "200.00")
+        self.assertEqual(response.data["shipping_amount"], "40.00")
+        self.assertEqual(response.data["tax_amount"], "0.00")
+        self.assertEqual(response.data["discount_amount"], "0.00")
+        self.assertEqual(response.data["total_amount"], "240.00")
+
+    def test_order_detail_contains_saved_delivery_address_snapshot(self):
+        order = self.create_order_for_customer()
+
+        response = self.client.get(self.order_detail_url(order.pk))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["delivery_recipient_name"], "Recipient home")
+        self.assertEqual(response.data["delivery_phone_number"], "9876543210")
+        self.assertEqual(response.data["delivery_address_line1"], "home street")
+        self.assertEqual(response.data["delivery_address_line2"], "")
+        self.assertEqual(response.data["delivery_city"], "Bengaluru")
+        self.assertEqual(response.data["delivery_state"], "Karnataka")
+        self.assertEqual(response.data["delivery_postal_code"], "560001")
+        self.assertEqual(response.data["delivery_country"], "India")
+        self.assertEqual(response.data["delivery_landmark"], "")
+
+    def test_order_address_snapshot_is_unchanged_after_address_edit_and_delete(
+        self,
+    ):
+        order = self.create_order_for_customer()
+        original_snapshot = {
+            "delivery_recipient_name": order.delivery_recipient_name,
+            "delivery_phone_number": order.delivery_phone_number,
+            "delivery_address_line1": order.delivery_address_line1,
+            "delivery_address_line2": order.delivery_address_line2,
+            "delivery_city": order.delivery_city,
+            "delivery_state": order.delivery_state,
+            "delivery_postal_code": order.delivery_postal_code,
+            "delivery_country": order.delivery_country,
+            "delivery_landmark": order.delivery_landmark,
+        }
+        self.address.recipient_name = "Updated Recipient"
+        self.address.address_line1 = "Updated Street"
+        self.address.save(update_fields=("recipient_name", "address_line1"))
+
+        edited_response = self.client.get(self.order_detail_url(order.pk))
+
+        self.assertEqual(edited_response.status_code, 200)
+        self.assertEqual(
+            {field: edited_response.data[field] for field in original_snapshot},
+            original_snapshot,
+        )
+
+        self.address.delete()
+        deleted_response = self.client.get(self.order_detail_url(order.pk))
+
+        self.assertEqual(deleted_response.status_code, 200)
+        self.assertEqual(
+            {field: deleted_response.data[field] for field in original_snapshot},
+            original_snapshot,
+        )
+
+    def test_order_history_does_not_expose_internal_fingerprint_fields(self):
+        self.create_order_for_customer()
+
+        response = self.client.get(self.order_history_url())
+
+        self.assertEqual(response.status_code, 200)
+        fields = response.data[0].keys()
+        for field in (
+            "idempotency_key",
+            "fingerprint_version",
+            "request_fingerprint",
+        ):
+            with self.subTest(field=field):
+                self.assertNotIn(field, fields)
+
+    def test_order_detail_does_not_expose_internal_fields(self):
+        order = self.create_order_for_customer()
+
+        response = self.client.get(self.order_detail_url(order.pk))
+
+        self.assertEqual(response.status_code, 200)
+        for field in (
+            "customer",
+            "customer_id",
+            "idempotency_key",
+            "fingerprint_version",
+            "request_fingerprint",
+            "inventory_transactions",
+            "audit_logs",
+        ):
+            with self.subTest(field=field):
+                self.assertNotIn(field, response.data)
 
 
 class DeliveryAddressAPITests(TestCase):
