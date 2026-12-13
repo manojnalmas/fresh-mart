@@ -1,13 +1,1008 @@
 from datetime import timedelta
 from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.contrib.auth.models import Permission
+from django.core.exceptions import ValidationError
+from django.http import Http404
+from django.test import SimpleTestCase, TestCase
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from .models import DeliveryAddress, Order
+from cart.models import Cart, CartItem
+from cart.services import add_cart_item
+from products.models import (
+    Category,
+    InventoryActorType,
+    InventorySource,
+    InventoryTransaction,
+    InventoryTransactionType,
+)
+from products.services import (
+    adjust_stock_for_admin,
+    create_product,
+    deduct_stock_for_order,
+)
+
+from .models import DeliveryAddress, Order, OrderItem
+from .serializers import (
+    CheckoutOrderItemSerializer,
+    CheckoutOrderResponseSerializer,
+    CheckoutRequestSerializer,
+)
+from .services import _create_checkout_fingerprint, create_order_from_cart
+
+
+class CheckoutSerializerTests(SimpleTestCase):
+    def item_instance(self, **overrides):
+        data = {
+            "product_id": 17,
+            "product_name": "Fresh Apples",
+            "product_sku": "APPLE-017",
+            "unit_price": Decimal("12.50"),
+            "quantity": 2,
+            "line_total": Decimal("25.00"),
+        }
+        data.update(overrides)
+        return SimpleNamespace(**data)
+
+    def order_instance(self, *, items=None, **overrides):
+        data = {
+            "id": 31,
+            "order_number": "ORDER-00031",
+            "order_status": "PENDING",
+            "payment_method": "COD",
+            "payment_status": "PENDING",
+            "items": items if items is not None else [],
+            "subtotal": Decimal("25.00"),
+            "shipping_amount": Decimal("40.00"),
+            "tax_amount": Decimal("0.00"),
+            "discount_amount": Decimal("0.00"),
+            "total_amount": Decimal("65.00"),
+        }
+        data.update(overrides)
+        return SimpleNamespace(**data)
+
+    def test_request_accepts_positive_delivery_address_id(self):
+        serializer = CheckoutRequestSerializer(
+            data={"delivery_address_id": 12}
+        )
+
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        self.assertEqual(
+            serializer.validated_data["delivery_address_id"],
+            12,
+        )
+
+    def test_request_rejects_missing_delivery_address_id(self):
+        serializer = CheckoutRequestSerializer(data={})
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("delivery_address_id", serializer.errors)
+
+    def test_request_rejects_zero_and_negative_delivery_address_ids(self):
+        for address_id in (0, -1):
+            with self.subTest(address_id=address_id):
+                serializer = CheckoutRequestSerializer(
+                    data={"delivery_address_id": address_id}
+                )
+
+                self.assertFalse(serializer.is_valid())
+                self.assertIn("delivery_address_id", serializer.errors)
+
+    def test_request_rejects_unknown_fields(self):
+        serializer = CheckoutRequestSerializer(
+            data={
+                "delivery_address_id": 12,
+                "customer": 99,
+            }
+        )
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("customer", serializer.errors)
+
+    def test_order_item_serializer_exposes_requested_fields(self):
+        serializer = CheckoutOrderItemSerializer()
+
+        self.assertEqual(
+            tuple(serializer.fields),
+            (
+                "product_id",
+                "product_name",
+                "product_sku",
+                "unit_price",
+                "quantity",
+                "line_total",
+            ),
+        )
+
+    def test_order_item_serializer_fields_are_read_only(self):
+        serializer = CheckoutOrderItemSerializer()
+
+        self.assertTrue(
+            all(field.read_only for field in serializer.fields.values())
+        )
+
+    def test_order_response_serializer_exposes_requested_fields(self):
+        serializer = CheckoutOrderResponseSerializer()
+
+        self.assertEqual(
+            tuple(serializer.fields),
+            (
+                "id",
+                "order_number",
+                "order_status",
+                "payment_method",
+                "payment_status",
+                "items",
+                "subtotal",
+                "shipping_amount",
+                "tax_amount",
+                "discount_amount",
+                "total_amount",
+            ),
+        )
+
+    def test_order_response_serializes_nested_items(self):
+        order = self.order_instance(items=[self.item_instance()])
+
+        data = CheckoutOrderResponseSerializer(order).data
+
+        self.assertEqual(
+            data["items"],
+            [
+                {
+                    "product_id": 17,
+                    "product_name": "Fresh Apples",
+                    "product_sku": "APPLE-017",
+                    "unit_price": "12.50",
+                    "quantity": 2,
+                    "line_total": "25.00",
+                }
+            ],
+        )
+
+    def test_order_response_fields_are_read_only(self):
+        serializer = CheckoutOrderResponseSerializer()
+
+        self.assertTrue(
+            all(field.read_only for field in serializer.fields.values())
+        )
+
+    def test_monetary_values_are_serialized_with_two_decimal_places(self):
+        order = self.order_instance(items=[self.item_instance()])
+
+        data = CheckoutOrderResponseSerializer(order).data
+
+        self.assertEqual(data["subtotal"], "25.00")
+        self.assertEqual(data["shipping_amount"], "40.00")
+        self.assertEqual(data["tax_amount"], "0.00")
+        self.assertEqual(data["discount_amount"], "0.00")
+        self.assertEqual(data["total_amount"], "65.00")
+        self.assertEqual(data["items"][0]["unit_price"], "12.50")
+        self.assertEqual(data["items"][0]["line_total"], "25.00")
+
+
+class CheckoutFingerprintTests(SimpleTestCase):
+    delivery_address_id = 7
+    cart_items = (
+        {"product_id": 9, "quantity": 2},
+        {"product_id": 3, "quantity": 1},
+    )
+
+    def fingerprint(self, *, delivery_address_id=None, cart_items=None):
+        if delivery_address_id is None:
+            delivery_address_id = self.delivery_address_id
+        if cart_items is None:
+            cart_items = self.cart_items
+        return _create_checkout_fingerprint(
+            delivery_address_id=delivery_address_id,
+            cart_items=cart_items,
+        )
+
+    def test_valid_inputs_return_lowercase_sha256_hex(self):
+        fingerprint = self.fingerprint()
+
+        self.assertEqual(len(fingerprint), 64)
+        self.assertRegex(fingerprint, r"\A[0-9a-f]{64}\Z")
+
+    def test_reordering_cart_items_preserves_fingerprint(self):
+        original = self.fingerprint()
+        reordered = self.fingerprint(
+            cart_items=tuple(reversed(self.cart_items)),
+        )
+
+        self.assertEqual(original, reordered)
+
+    def test_changing_delivery_address_changes_fingerprint(self):
+        original = self.fingerprint()
+        changed_address = self.fingerprint(delivery_address_id=8)
+
+        self.assertNotEqual(original, changed_address)
+
+    def test_changing_product_quantity_changes_fingerprint(self):
+        original = self.fingerprint()
+        changed_quantity = self.fingerprint(
+            cart_items=(
+                {"product_id": 9, "quantity": 3},
+                {"product_id": 3, "quantity": 1},
+            ),
+        )
+
+        self.assertNotEqual(original, changed_quantity)
+
+    def test_changing_product_id_changes_fingerprint(self):
+        original = self.fingerprint()
+        changed_product = self.fingerprint(
+            cart_items=(
+                {"product_id": 8, "quantity": 2},
+                {"product_id": 3, "quantity": 1},
+            ),
+        )
+
+        self.assertNotEqual(original, changed_product)
+
+    def test_zero_and_negative_ids_or_quantities_are_rejected(self):
+        invalid_inputs = (
+            (0, self.cart_items),
+            (-1, self.cart_items),
+            (self.delivery_address_id, ({"product_id": 0, "quantity": 1},)),
+            (self.delivery_address_id, ({"product_id": -1, "quantity": 1},)),
+            (self.delivery_address_id, ({"product_id": 1, "quantity": 0},)),
+            (self.delivery_address_id, ({"product_id": 1, "quantity": -1},)),
+        )
+
+        for address_id, cart_items in invalid_inputs:
+            with self.subTest(address_id=address_id, cart_items=cart_items):
+                with self.assertRaises(ValidationError):
+                    self.fingerprint(
+                        delivery_address_id=address_id,
+                        cart_items=cart_items,
+                    )
+
+    def test_boolean_ids_or_quantities_are_rejected(self):
+        invalid_inputs = (
+            (True, self.cart_items),
+            (
+                self.delivery_address_id,
+                ({"product_id": True, "quantity": 1},),
+            ),
+            (
+                self.delivery_address_id,
+                ({"product_id": 1, "quantity": True},),
+            ),
+        )
+
+        for address_id, cart_items in invalid_inputs:
+            with self.subTest(address_id=address_id, cart_items=cart_items):
+                with self.assertRaises(ValidationError):
+                    self.fingerprint(
+                        delivery_address_id=address_id,
+                        cart_items=cart_items,
+                    )
+
+    def test_duplicate_product_ids_are_rejected(self):
+        duplicate_items = (
+            {"product_id": 3, "quantity": 1},
+            {"product_id": 3, "quantity": 2},
+        )
+
+        with self.assertRaises(ValidationError):
+            self.fingerprint(cart_items=duplicate_items)
+
+    def test_invalid_cart_item_structures_are_rejected(self):
+        invalid_cart_items = (
+            None,
+            [None],
+            [(3, 1)],
+            [{"quantity": 1}],
+            [{"product_id": 3}],
+        )
+
+        for cart_items in invalid_cart_items:
+            with self.subTest(cart_items=cart_items):
+                with self.assertRaises(ValidationError):
+                    _create_checkout_fingerprint(
+                        delivery_address_id=self.delivery_address_id,
+                        cart_items=cart_items,
+                    )
+
+    def test_repeated_identical_inputs_return_same_fingerprint(self):
+        first = self.fingerprint()
+        second = self.fingerprint()
+
+        self.assertEqual(first, second)
+
+
+class CheckoutServiceTests(TestCase):
+    def setUp(self):
+        user_model = get_user_model()
+        self.customer = user_model.objects.create_user(
+            email="checkout-customer@example.com",
+            password="test-password",
+        )
+        self.other_customer = user_model.objects.create_user(
+            email="other-checkout-customer@example.com",
+            password="test-password",
+        )
+        self.stock_admin = user_model.objects.create_user(
+            email="checkout-stock-admin@example.com",
+            password="test-password",
+        )
+        self.stock_admin.is_staff = True
+        self.stock_admin.save(update_fields=("is_staff",))
+        stock_permissions = Permission.objects.filter(
+            content_type__app_label="products",
+            codename__in=("add_product", "adjust_product_stock"),
+        )
+        self.stock_admin.user_permissions.add(*stock_permissions)
+
+        self.category = Category.objects.create(
+            name="Checkout Produce",
+            slug="checkout-produce",
+        )
+        self.apples = self.make_product(
+            suffix="apples",
+            name="Fresh Apples",
+            sku="CHECKOUT-APPLE",
+            price="100.00",
+            initial_stock=20,
+        )
+        self.bananas = self.make_product(
+            suffix="bananas",
+            name="Fresh Bananas",
+            sku="CHECKOUT-BANANA",
+            price="399.00",
+            initial_stock=20,
+        )
+        self.address = self.create_address(user=self.customer)
+
+    def make_product(self, *, suffix, name, sku, price, initial_stock):
+        return create_product(
+            actor=self.stock_admin,
+            validated_data={
+                "name": name,
+                "slug": f"checkout-{suffix}",
+                "sku": sku,
+                "category": self.category,
+                "price": Decimal(price),
+                "initial_stock": initial_stock,
+            },
+        )
+
+    def create_address(self, *, user, suffix="home"):
+        return DeliveryAddress.objects.create(
+            user=user,
+            recipient_name=f"Recipient {suffix}",
+            phone_number="9876543210",
+            address_line1=f"{suffix} street",
+            address_line2="",
+            city="Bengaluru",
+            state="Karnataka",
+            postal_code="560001",
+            country="India",
+            landmark="",
+        )
+
+    def add_to_cart(self, product=None, *, quantity=1):
+        product = product or self.apples
+        return add_cart_item(
+            user=self.customer,
+            product_id=product.pk,
+            quantity=quantity,
+        )
+
+    def checkout(self, *, address=None, idempotency_key="checkout-test-key"):
+        address = address or self.address
+        return create_order_from_cart(
+            customer=self.customer,
+            delivery_address_id=address.pk,
+            idempotency_key=idempotency_key,
+        )
+
+    def test_checkout_creates_pending_cod_order(self):
+        self.add_to_cart()
+
+        order = self.checkout()
+
+        self.assertEqual(order.order_status, Order.Status.PENDING)
+        self.assertEqual(order.payment_method, Order.PaymentMethod.COD)
+        self.assertEqual(order.payment_status, Order.PaymentStatus.PENDING)
+        self.assertEqual(order.customer, self.customer)
+
+    def test_checkout_saves_order_item_snapshots(self):
+        self.add_to_cart(quantity=2)
+
+        order = self.checkout()
+
+        item = OrderItem.objects.get(order=order)
+        self.assertEqual(item.product, self.apples)
+        self.assertEqual(item.product_name, "Fresh Apples")
+        self.assertEqual(item.product_sku, "CHECKOUT-APPLE")
+        self.assertEqual(item.unit_price, Decimal("100.00"))
+        self.assertEqual(item.quantity, 2)
+        self.assertEqual(item.line_total, Decimal("200.00"))
+        self.assertEqual(order.delivery_address, self.address)
+        self.assertEqual(order.delivery_recipient_name, "Recipient home")
+        self.assertEqual(order.delivery_address_line1, "home street")
+        self.assertEqual(order.delivery_city, "Bengaluru")
+
+    def test_checkout_charges_shipping_below_499(self):
+        self.add_to_cart(quantity=1)
+
+        order = self.checkout()
+
+        self.assertEqual(order.subtotal, Decimal("100.00"))
+        self.assertEqual(order.shipping_amount, Decimal("40.00"))
+        self.assertEqual(order.total_amount, Decimal("140.00"))
+
+    def test_checkout_has_free_shipping_at_499(self):
+        self.add_to_cart(self.apples)
+        self.add_to_cart(self.bananas)
+
+        order = self.checkout()
+
+        self.assertEqual(order.subtotal, Decimal("499.00"))
+        self.assertEqual(order.shipping_amount, Decimal("0.00"))
+        self.assertEqual(order.total_amount, Decimal("499.00"))
+
+    def test_checkout_sets_tax_and_discount_to_zero(self):
+        self.add_to_cart()
+
+        order = self.checkout()
+
+        self.assertEqual(order.tax_amount, Decimal("0.00"))
+        self.assertEqual(order.discount_amount, Decimal("0.00"))
+
+    def test_checkout_deducts_stock_and_creates_order_ledger_entry(self):
+        self.add_to_cart(quantity=3)
+
+        order = self.checkout()
+
+        self.apples.refresh_from_db()
+        self.assertEqual(self.apples.stock_quantity, 17)
+        movement = InventoryTransaction.objects.get(
+            order=order,
+            product=self.apples,
+            transaction_type=InventoryTransactionType.ORDER_DEDUCTED,
+        )
+        self.assertEqual(movement.quantity, 3)
+        self.assertEqual(movement.previous_stock, 20)
+        self.assertEqual(movement.new_stock, 17)
+        self.assertEqual(movement.actor, self.customer)
+        self.assertEqual(movement.actor_type, InventoryActorType.CUSTOMER)
+        self.assertEqual(movement.source, InventorySource.ORDER_CHECKOUT)
+
+    def test_successful_checkout_clears_the_cart(self):
+        self.add_to_cart(quantity=2)
+
+        order = self.checkout()
+
+        self.assertFalse(
+            CartItem.objects.filter(cart__user=self.customer).exists()
+        )
+        self.assertTrue(
+            InventoryTransaction.objects.filter(
+                order=order,
+                transaction_type=InventoryTransactionType.ORDER_DEDUCTED,
+            ).exists()
+        )
+        self.assertTrue(Cart.objects.filter(user=self.customer).exists())
+
+    def test_empty_cart_is_rejected_for_a_new_checkout(self):
+        with self.assertRaises(ValidationError):
+            self.checkout()
+
+        self.assertFalse(Order.objects.filter(customer=self.customer).exists())
+        self.assertFalse(Cart.objects.filter(user=self.customer).exists())
+
+    def test_another_customers_delivery_address_is_rejected(self):
+        other_address = self.create_address(
+            user=self.other_customer,
+            suffix="other",
+        )
+        self.add_to_cart()
+
+        with self.assertRaises(Http404):
+            self.checkout(address=other_address)
+
+        self.assertFalse(Order.objects.filter(customer=self.customer).exists())
+        self.assertTrue(
+            CartItem.objects.filter(cart__user=self.customer).exists()
+        )
+
+    def test_insufficient_stock_rolls_back_order_stock_ledger_and_cart(self):
+        self.add_to_cart(quantity=4)
+        adjust_stock_for_admin(
+            product_id=self.apples.pk,
+            transaction_type=InventoryTransactionType.STOCK_OUT,
+            reason="Prepare insufficient-stock checkout test",
+            actor=self.stock_admin,
+            idempotency_token="checkout-insufficient-stock",
+            quantity=17,
+        )
+        self.apples.refresh_from_db()
+        transaction_count = InventoryTransaction.objects.count()
+
+        with self.assertRaises(ValidationError):
+            self.checkout()
+
+        self.apples.refresh_from_db()
+        self.assertEqual(self.apples.stock_quantity, 3)
+        self.assertEqual(InventoryTransaction.objects.count(), transaction_count)
+        self.assertFalse(Order.objects.filter(customer=self.customer).exists())
+        self.assertFalse(
+            OrderItem.objects.filter(order__customer=self.customer).exists()
+        )
+        self.assertTrue(
+            CartItem.objects.filter(cart__user=self.customer).exists()
+        )
+
+    def test_checkout_rolls_back_order_and_cart_when_stock_deduction_fails(self):
+        self.add_to_cart(self.apples)
+        self.add_to_cart(self.bananas)
+        original_stock = {
+            self.apples.pk: self.apples.stock_quantity,
+            self.bananas.pk: self.bananas.stock_quantity,
+        }
+        transaction_count = InventoryTransaction.objects.count()
+        attempted_order_ids = []
+
+        def deduct_then_raise(*args, **kwargs):
+            attempted_order_ids.append(kwargs["order_id"])
+            deduct_stock_for_order(*args, **kwargs)
+            raise RuntimeError("Failure after stock deduction")
+
+        with patch(
+            "products.services.deduct_stock_for_order",
+            wraps=deduct_stock_for_order,
+            side_effect=deduct_then_raise,
+        ) as mocked_deduction:
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Failure after stock deduction",
+            ):
+                self.checkout(
+                    idempotency_key="checkout-fail-after-deduction"
+                )
+
+        mocked_deduction.assert_called_once()
+        self.assertEqual(len(attempted_order_ids), 1)
+
+        self.apples.refresh_from_db()
+        self.bananas.refresh_from_db()
+        self.assertEqual(
+            self.apples.stock_quantity,
+            original_stock[self.apples.pk],
+        )
+        self.assertEqual(
+            self.bananas.stock_quantity,
+            original_stock[self.bananas.pk],
+        )
+        self.assertFalse(Order.objects.filter(customer=self.customer).exists())
+        self.assertFalse(
+            Order.objects.filter(pk=attempted_order_ids[0]).exists()
+        )
+        self.assertFalse(
+            OrderItem.objects.filter(order_id=attempted_order_ids[0]).exists()
+        )
+        self.assertFalse(
+            OrderItem.objects.filter(order__customer=self.customer).exists()
+        )
+        self.assertEqual(InventoryTransaction.objects.count(), transaction_count)
+        self.assertEqual(
+            CartItem.objects.filter(cart__user=self.customer).count(),
+            2,
+        )
+
+    def test_same_key_and_cart_returns_existing_order_without_double_deduction(self):
+        self.add_to_cart(quantity=2)
+        original_order = self.checkout(idempotency_key="checkout-retry-same")
+        self.add_to_cart(quantity=2)
+
+        retried_order = self.checkout(idempotency_key="checkout-retry-same")
+
+        self.apples.refresh_from_db()
+        self.assertEqual(retried_order.pk, original_order.pk)
+        self.assertEqual(self.apples.stock_quantity, 18)
+        self.assertEqual(
+            InventoryTransaction.objects.filter(
+                order=original_order,
+                transaction_type=InventoryTransactionType.ORDER_DEDUCTED,
+            ).count(),
+            1,
+        )
+        self.assertEqual(Order.objects.filter(customer=self.customer).count(), 1)
+
+    def test_same_key_with_different_nonempty_cart_is_rejected(self):
+        self.add_to_cart(quantity=2)
+        original_order = self.checkout(idempotency_key="checkout-retry-changed")
+        self.add_to_cart(self.bananas)
+
+        with self.assertRaises(ValidationError):
+            self.checkout(idempotency_key="checkout-retry-changed")
+
+        self.bananas.refresh_from_db()
+        self.assertEqual(self.bananas.stock_quantity, 20)
+        self.assertEqual(Order.objects.filter(customer=self.customer).count(), 1)
+        self.assertEqual(
+            InventoryTransaction.objects.filter(
+                order=original_order,
+                transaction_type=InventoryTransactionType.ORDER_DEDUCTED,
+            ).count(),
+            1,
+        )
+        self.assertTrue(
+            CartItem.objects.filter(cart__user=self.customer).exists()
+        )
+
+    def test_same_key_with_empty_cart_returns_existing_order(self):
+        original_order = self.checkout_with_items(
+            idempotency_key="checkout-retry-empty"
+        )
+        self.apples.refresh_from_db()
+        stock_after_checkout = self.apples.stock_quantity
+
+        retried_order = self.checkout(idempotency_key="checkout-retry-empty")
+
+        self.apples.refresh_from_db()
+        self.assertEqual(retried_order.pk, original_order.pk)
+        self.assertEqual(self.apples.stock_quantity, stock_after_checkout)
+        self.assertEqual(Order.objects.filter(customer=self.customer).count(), 1)
+        self.assertFalse(
+            CartItem.objects.filter(cart__user=self.customer).exists()
+        )
+
+    def test_same_key_with_different_address_is_rejected(self):
+        self.checkout_with_items(idempotency_key="checkout-retry-address")
+        other_address = self.create_address(user=self.customer, suffix="work")
+
+        with self.assertRaises(ValidationError):
+            self.checkout(
+                address=other_address,
+                idempotency_key="checkout-retry-address",
+            )
+
+        self.assertEqual(Order.objects.filter(customer=self.customer).count(), 1)
+
+    def checkout_with_items(self, *, idempotency_key):
+        self.add_to_cart(quantity=2)
+        return self.checkout(idempotency_key=idempotency_key)
+
+
+class CheckoutAPITests(TestCase):
+    def setUp(self):
+        user_model = get_user_model()
+        self.customer = user_model.objects.create_user(
+            email="checkout-api-customer@example.com",
+            password="test-password",
+        )
+        self.other_customer = user_model.objects.create_user(
+            email="other-checkout-api-customer@example.com",
+            password="test-password",
+        )
+        self.stock_admin = user_model.objects.create_user(
+            email="checkout-api-stock-admin@example.com",
+            password="test-password",
+        )
+        self.stock_admin.is_staff = True
+        self.stock_admin.save(update_fields=("is_staff",))
+        add_product_permission = Permission.objects.get(
+            codename="add_product",
+            content_type__app_label="products",
+        )
+        self.stock_admin.user_permissions.add(add_product_permission)
+
+        self.category = Category.objects.create(
+            name="Checkout API Produce",
+            slug="checkout-api-produce",
+        )
+        self.apples = self.make_product(
+            suffix="apples",
+            name="Fresh Apples",
+            sku="CHECKOUT-API-APPLE",
+            price="100.00",
+        )
+        self.bananas = self.make_product(
+            suffix="bananas",
+            name="Fresh Bananas",
+            sku="CHECKOUT-API-BANANA",
+            price="399.00",
+        )
+        self.address = self.create_address(user=self.customer)
+        self.client = self.authenticated_client(self.customer)
+
+    def make_product(self, *, suffix, name, sku, price):
+        return create_product(
+            actor=self.stock_admin,
+            validated_data={
+                "name": name,
+                "slug": f"checkout-api-{suffix}",
+                "sku": sku,
+                "category": self.category,
+                "price": Decimal(price),
+                "initial_stock": 20,
+            },
+        )
+
+    def create_address(self, *, user, suffix="home"):
+        return DeliveryAddress.objects.create(
+            user=user,
+            recipient_name=f"Recipient {suffix}",
+            phone_number="9876543210",
+            address_line1=f"{suffix} street",
+            address_line2="",
+            city="Bengaluru",
+            state="Karnataka",
+            postal_code="560001",
+            country="India",
+            landmark="",
+        )
+
+    def authenticated_client(self, user, *, enforce_csrf_checks=False):
+        client = APIClient(enforce_csrf_checks=enforce_csrf_checks)
+        self.assertTrue(
+            client.login(email=user.email, password="test-password")
+        )
+        client.get("/api/v1/auth/csrf/")
+        return client
+
+    def checkout_url(self):
+        return reverse("orders_checkout:checkout")
+
+    def add_to_cart(self, product=None, *, quantity=1):
+        product = product or self.apples
+        return add_cart_item(
+            user=self.customer,
+            product_id=product.pk,
+            quantity=quantity,
+        )
+
+    def post_checkout(
+        self,
+        *,
+        client=None,
+        payload=None,
+        address=None,
+        idempotency_key="checkout-api-key",
+        send_idempotency_key=True,
+        send_csrf_token=True,
+    ):
+        client = client or self.client
+        if payload is None:
+            address = address or self.address
+            payload = {"delivery_address_id": address.pk}
+
+        headers = {}
+        if send_idempotency_key:
+            headers["HTTP_IDEMPOTENCY_KEY"] = idempotency_key
+        if send_csrf_token:
+            csrf_cookie = client.cookies.get("csrftoken")
+            if csrf_cookie is not None:
+                headers["HTTP_X_CSRFTOKEN"] = csrf_cookie.value
+
+        return client.post(
+            self.checkout_url(),
+            payload,
+            format="json",
+            **headers,
+        )
+
+    def test_checkout_requires_authentication(self):
+        client = APIClient()
+        client.get("/api/v1/auth/csrf/")
+
+        response = self.post_checkout(client=client)
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_checkout_requires_csrf_token(self):
+        client = self.authenticated_client(
+            self.customer,
+            enforce_csrf_checks=True,
+        )
+
+        response = self.post_checkout(
+            client=client,
+            send_csrf_token=False,
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_checkout_requires_idempotency_key_header(self):
+        response = self.post_checkout(send_idempotency_key=False)
+
+        self.assertEqual(response.status_code, 400)
+
+    def test_checkout_rejects_empty_idempotency_key_header(self):
+        response = self.post_checkout(idempotency_key="")
+
+        self.assertEqual(response.status_code, 400)
+
+    def test_checkout_requires_delivery_address_id(self):
+        response = self.post_checkout(payload={})
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("delivery_address_id", response.data)
+
+    def test_checkout_rejects_invalid_and_unknown_request_fields(self):
+        invalid_payloads = (
+            {"delivery_address_id": 0},
+            {
+                "delivery_address_id": self.address.pk,
+                "customer_id": self.other_customer.pk,
+            },
+        )
+
+        for payload in invalid_payloads:
+            with self.subTest(payload=payload):
+                response = self.post_checkout(payload=payload)
+
+                self.assertEqual(response.status_code, 400)
+
+    def test_checkout_rejects_another_customers_delivery_address(self):
+        other_address = self.create_address(
+            user=self.other_customer,
+            suffix="other",
+        )
+        self.add_to_cart()
+
+        response = self.post_checkout(address=other_address)
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_checkout_rejects_an_empty_cart(self):
+        response = self.post_checkout()
+
+        self.assertEqual(response.status_code, 400)
+
+    def test_valid_checkout_returns_created_order_details(self):
+        self.add_to_cart(quantity=2)
+
+        response = self.post_checkout()
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.data["order_status"], Order.Status.PENDING)
+        self.assertEqual(
+            response.data["payment_method"],
+            Order.PaymentMethod.COD,
+        )
+        self.assertEqual(
+            response.data["payment_status"],
+            Order.PaymentStatus.PENDING,
+        )
+        self.assertTrue(
+            Order.objects.filter(
+                pk=response.data["id"],
+                customer=self.customer,
+                order_number=response.data["order_number"],
+            ).exists()
+        )
+
+    def test_checkout_response_contains_items_and_decimal_totals(self):
+        self.add_to_cart(quantity=2)
+
+        response = self.post_checkout()
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(
+            response.data["items"],
+            [
+                {
+                    "product_id": self.apples.pk,
+                    "product_name": "Fresh Apples",
+                    "product_sku": "CHECKOUT-API-APPLE",
+                    "unit_price": "100.00",
+                    "quantity": 2,
+                    "line_total": "200.00",
+                }
+            ],
+        )
+        for field in (
+            "subtotal",
+            "shipping_amount",
+            "tax_amount",
+            "discount_amount",
+            "total_amount",
+        ):
+            with self.subTest(field=field):
+                self.assertIsInstance(response.data[field], str)
+                self.assertRegex(response.data[field], r"\A\d+\.\d{2}\Z")
+
+        self.assertEqual(response.data["subtotal"], "200.00")
+        self.assertEqual(response.data["shipping_amount"], "40.00")
+        self.assertEqual(response.data["tax_amount"], "0.00")
+        self.assertEqual(response.data["discount_amount"], "0.00")
+        self.assertEqual(response.data["total_amount"], "240.00")
+
+    def test_same_key_and_cart_retry_returns_existing_order(self):
+        self.add_to_cart(quantity=2)
+        first_response = self.post_checkout(
+            idempotency_key="checkout-api-retry-same"
+        )
+        self.assertEqual(first_response.status_code, 201)
+        self.apples.refresh_from_db()
+        stock_after_checkout = self.apples.stock_quantity
+
+        self.add_to_cart(quantity=2)
+        retry_response = self.post_checkout(
+            idempotency_key="checkout-api-retry-same"
+        )
+
+        self.apples.refresh_from_db()
+        self.assertEqual(retry_response.status_code, 201)
+        self.assertEqual(retry_response.data["id"], first_response.data["id"])
+        self.assertEqual(self.apples.stock_quantity, stock_after_checkout)
+        self.assertEqual(
+            InventoryTransaction.objects.filter(
+                order_id=first_response.data["id"],
+                transaction_type=InventoryTransactionType.ORDER_DEDUCTED,
+            ).count(),
+            1,
+        )
+
+    def test_same_key_with_different_cart_returns_bad_request(self):
+        self.add_to_cart(quantity=2)
+        first_response = self.post_checkout(
+            idempotency_key="checkout-api-retry-cart"
+        )
+        self.assertEqual(first_response.status_code, 201)
+        self.add_to_cart(self.bananas)
+
+        response = self.post_checkout(
+            idempotency_key="checkout-api-retry-cart"
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+    def test_same_key_with_empty_cart_returns_existing_order(self):
+        self.add_to_cart(quantity=2)
+        first_response = self.post_checkout(
+            idempotency_key="checkout-api-retry-empty"
+        )
+        self.assertEqual(first_response.status_code, 201)
+        self.apples.refresh_from_db()
+        stock_after_checkout = self.apples.stock_quantity
+
+        retry_response = self.post_checkout(
+            idempotency_key="checkout-api-retry-empty"
+        )
+
+        self.apples.refresh_from_db()
+        self.assertEqual(retry_response.status_code, 201)
+        self.assertEqual(retry_response.data["id"], first_response.data["id"])
+        self.assertEqual(self.apples.stock_quantity, stock_after_checkout)
+
+    def test_same_key_with_different_address_returns_bad_request(self):
+        self.add_to_cart(quantity=2)
+        first_response = self.post_checkout(
+            idempotency_key="checkout-api-retry-address"
+        )
+        self.assertEqual(first_response.status_code, 201)
+        other_address = self.create_address(
+            user=self.customer,
+            suffix="work",
+        )
+
+        response = self.post_checkout(
+            address=other_address,
+            idempotency_key="checkout-api-retry-address",
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+    def test_successful_checkout_clears_the_customer_cart(self):
+        self.add_to_cart(quantity=2)
+
+        response = self.post_checkout()
+
+        self.assertEqual(response.status_code, 201)
+        self.assertFalse(
+            CartItem.objects.filter(cart__user=self.customer).exists()
+        )
 
 
 class DeliveryAddressAPITests(TestCase):

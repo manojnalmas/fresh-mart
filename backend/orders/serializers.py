@@ -2,7 +2,7 @@ from collections.abc import Mapping
 
 from rest_framework import serializers
 
-from .models import DeliveryAddress
+from .models import DeliveryAddress, Order, OrderItem
 
 
 class StrictModelSerializer(serializers.ModelSerializer):
@@ -61,3 +61,91 @@ class DeliveryAddressSerializer(StrictModelSerializer):
             "created_at",
             "updated_at",
         )
+
+
+class CheckoutRequestSerializer(serializers.Serializer):
+    delivery_address_id = serializers.IntegerField(min_value=1)
+
+    def to_internal_value(self, data):
+        if isinstance(data, Mapping):
+            unknown_fields = set(data) - set(self.fields)
+            if unknown_fields:
+                raise serializers.ValidationError(
+                    {
+                        field: ["Unknown field."]
+                        for field in sorted(unknown_fields)
+                    }
+                )
+        return super().to_internal_value(data)
+
+
+class CheckoutOrderItemSerializer(serializers.ModelSerializer):
+    product_id = serializers.IntegerField(read_only=True)
+    unit_price = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+    line_total = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+
+    class Meta:
+        model = OrderItem
+        fields = (
+            "product_id",
+            "product_name",
+            "product_sku",
+            "unit_price",
+            "quantity",
+            "line_total",
+        )
+        read_only_fields = fields
+
+
+class CheckoutOrderResponseSerializer(serializers.ModelSerializer):
+    items = CheckoutOrderItemSerializer(many=True, read_only=True)
+    subtotal = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+    shipping_amount = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+    tax_amount = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+    discount_amount = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+    total_amount = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+
+    class Meta:
+        model = Order
+        fields = (
+            "id",
+            "order_number",
+            "order_status",
+            "payment_method",
+            "payment_status",
+            "items",
+            "subtotal",
+            "shipping_amount",
+            "tax_amount",
+            "discount_amount",
+            "total_amount",
+        )
+        read_only_fields = fields

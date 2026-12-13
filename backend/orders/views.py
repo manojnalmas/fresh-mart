@@ -10,7 +10,11 @@ from rest_framework.views import APIView
 
 from . import services
 from .models import DeliveryAddress
-from .serializers import DeliveryAddressSerializer
+from .serializers import (
+    CheckoutOrderResponseSerializer,
+    CheckoutRequestSerializer,
+    DeliveryAddressSerializer,
+)
 
 
 def _raise_api_validation_error(error):
@@ -26,6 +30,34 @@ def _raise_api_validation_error(error):
 class AuthenticatedDeliveryAddressAPIView(APIView):
     authentication_classes = (SessionAuthentication,)
     permission_classes = (IsAuthenticated,)
+
+
+class CheckoutAPIView(AuthenticatedDeliveryAddressAPIView):
+    def post(self, request):
+        serializer = CheckoutRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        idempotency_key = request.headers.get("Idempotency-Key")
+        if idempotency_key is None:
+            raise serializers.ValidationError(
+                {"Idempotency-Key": ["This header is required."]}
+            )
+
+        try:
+            order = services.create_order_from_cart(
+                customer=request.user,
+                delivery_address_id=serializer.validated_data[
+                    "delivery_address_id"
+                ],
+                idempotency_key=idempotency_key,
+            )
+        except DjangoValidationError as exc:
+            _raise_api_validation_error(exc)
+
+        return Response(
+            CheckoutOrderResponseSerializer(order).data,
+            status=status.HTTP_201_CREATED,
+        )
 
 
 class DeliveryAddressListCreateView(AuthenticatedDeliveryAddressAPIView):
