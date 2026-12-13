@@ -11,10 +11,13 @@ from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import close_old_connections, connection, connections, transaction
 from django.db.models.signals import post_save
+from django.http import Http404
 from django.test import SimpleTestCase, TestCase, TransactionTestCase
 from django.test.utils import CaptureQueriesContext
 from django.urls import resolve, reverse
 from rest_framework.test import APIClient
+
+from orders.models import Order, OrderItem
 
 from .idempotency import (
     CURRENT_FINGERPRINT_VERSION,
@@ -42,6 +45,8 @@ from .services import (
     _validate_stock_adjustment_input,
     adjust_stock_for_admin,
     create_product,
+    deduct_stock_for_order,
+    restore_stock_for_cancelled_order,
 )
 from .views import ProductCreateView, ProductDetailView, ProductListView
 
@@ -478,6 +483,426 @@ class CreateProductTests(TestCase):
                 reason="Initial product stock",
             ).exists()
         )
+
+
+class OrderInventoryServiceTests(TestCase):
+    def setUp(self):
+        user_model = get_user_model()
+        self.admin = user_model.objects.create_user(
+            email="order-inventory-admin@example.com",
+            password="test-password",
+        )
+        self.admin.is_staff = True
+        self.admin.save(update_fields=("is_staff",))
+        add_product_permission = Permission.objects.get(
+            codename="add_product",
+            content_type__app_label="products",
+        )
+        self.admin.user_permissions.add(add_product_permission)
+        self.customer = user_model.objects.create_user(
+            email="order-inventory-customer@example.com",
+            password="test-password",
+        )
+        self.other_customer = user_model.objects.create_user(
+            email="order-inventory-other-customer@example.com",
+            password="test-password",
+        )
+        self.category = Category.objects.create(
+            name="Order Inventory Category",
+            slug="order-inventory-category",
+        )
+        self.product = self.create_product(
+            slug="order-inventory-product",
+            sku="ORDER-INVENTORY-001",
+            stock=10,
+        )
+        self.order_sequence = 0
+
+    def create_product(self, *, slug, sku, stock):
+        return create_product(
+            validated_data={
+                "name": slug.replace("-", " ").title(),
+                "slug": slug,
+                "sku": sku,
+                "category": self.category,
+                "price": Decimal("12.50"),
+                "initial_stock": stock,
+            },
+            actor=self.admin,
+        )
+
+    def create_order(
+        self,
+        items,
+        *,
+        customer=None,
+        status=Order.Status.PENDING,
+    ):
+        self.order_sequence += 1
+        sequence = self.order_sequence
+        order = Order.objects.create(
+            order_number=f"PRODUCT-TEST-ORDER-{sequence:04d}",
+            customer=customer or self.customer,
+            delivery_recipient_name="Test Recipient",
+            delivery_phone_number="9876543210",
+            delivery_address_line1="12 Market Road",
+            delivery_address_line2="",
+            delivery_city="Bengaluru",
+            delivery_state="Karnataka",
+            delivery_postal_code="560001",
+            delivery_country="India",
+            delivery_landmark="",
+            subtotal=Decimal("100.00"),
+            shipping_amount=Decimal("40.00"),
+            tax_amount=Decimal("0.00"),
+            discount_amount=Decimal("0.00"),
+            total_amount=Decimal("140.00"),
+            order_status=status,
+            idempotency_key=f"product-test-{sequence}".encode("ascii"),
+            fingerprint_version=1,
+            request_fingerprint=f"{sequence:064x}",
+        )
+        for product, quantity in items:
+            OrderItem.objects.create(
+                order=order,
+                product=product,
+                product_name=product.name,
+                product_sku=product.sku,
+                unit_price=product.price,
+                quantity=quantity,
+                line_total=product.price * quantity,
+            )
+        return order
+
+    def order_movements(self, order, transaction_type=None):
+        movements = InventoryTransaction.objects.filter(order=order)
+        if transaction_type is not None:
+            movements = movements.filter(transaction_type=transaction_type)
+        return movements
+
+    def product_ledger_count(self, product):
+        return InventoryTransaction.objects.filter(product=product).count()
+
+    def test_deduct_stock_for_order_creates_checkout_ledger(self):
+        order = self.create_order([(self.product, 3)])
+
+        movements = deduct_stock_for_order(
+            order_id=order.pk,
+            customer=self.customer,
+        )
+
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock_quantity, 7)
+        self.assertEqual(len(movements), 1)
+        movement = self.order_movements(
+            order,
+            InventoryTransactionType.ORDER_DEDUCTED,
+        ).get()
+        self.assertEqual(movement.product, self.product)
+        self.assertEqual(movement.quantity, 3)
+        self.assertEqual(movement.previous_stock, 10)
+        self.assertEqual(movement.new_stock, 7)
+        self.assertEqual(movement.actor, self.customer)
+        self.assertEqual(movement.actor_type, InventoryActorType.CUSTOMER)
+        self.assertEqual(movement.source, InventorySource.ORDER_CHECKOUT)
+        self.assertEqual(self.order_movements(order).count(), 1)
+
+    def test_insufficient_stock_rejects_deduction_without_partial_changes(self):
+        second_product = self.create_product(
+            slug="order-inventory-second-product",
+            sku="ORDER-INVENTORY-002",
+            stock=2,
+        )
+        order = self.create_order(
+            [(self.product, 2), (second_product, 3)]
+        )
+        original_ledger_counts = {
+            self.product.pk: self.product_ledger_count(self.product),
+            second_product.pk: self.product_ledger_count(second_product),
+        }
+
+        with self.assertRaises(ValidationError):
+            deduct_stock_for_order(
+                order_id=order.pk,
+                customer=self.customer,
+            )
+
+        self.product.refresh_from_db()
+        second_product.refresh_from_db()
+        self.assertEqual(self.product.stock_quantity, 10)
+        self.assertEqual(second_product.stock_quantity, 2)
+        self.assertEqual(
+            self.product_ledger_count(self.product),
+            original_ledger_counts[self.product.pk],
+        )
+        self.assertEqual(
+            self.product_ledger_count(second_product),
+            original_ledger_counts[second_product.pk],
+        )
+        self.assertEqual(self.order_movements(order).count(), 0)
+
+    def test_deduction_rejects_unauthenticated_customer(self):
+        order = self.create_order([(self.product, 2)])
+
+        with self.assertRaises(PermissionDenied):
+            deduct_stock_for_order(
+                order_id=order.pk,
+                customer=AnonymousUser(),
+            )
+
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock_quantity, 10)
+        self.assertEqual(self.order_movements(order).count(), 0)
+
+    def test_deduction_rejects_another_customers_order(self):
+        order = self.create_order([(self.product, 2)])
+
+        with self.assertRaises(Http404):
+            deduct_stock_for_order(
+                order_id=order.pk,
+                customer=self.other_customer,
+            )
+
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock_quantity, 10)
+        self.assertEqual(self.order_movements(order).count(), 0)
+
+    def test_deduction_rejects_non_pending_order(self):
+        order = self.create_order(
+            [(self.product, 2)],
+            status=Order.Status.CONFIRMED,
+        )
+
+        with self.assertRaises(ValidationError):
+            deduct_stock_for_order(
+                order_id=order.pk,
+                customer=self.customer,
+            )
+
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock_quantity, 10)
+        self.assertEqual(self.order_movements(order).count(), 0)
+
+    def test_repeated_deduction_does_not_create_second_movement(self):
+        order = self.create_order([(self.product, 2)])
+        deduct_stock_for_order(order_id=order.pk, customer=self.customer)
+
+        with self.assertRaises(ValidationError):
+            deduct_stock_for_order(
+                order_id=order.pk,
+                customer=self.customer,
+            )
+
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock_quantity, 8)
+        self.assertEqual(
+            self.order_movements(
+                order,
+                InventoryTransactionType.ORDER_DEDUCTED,
+            ).count(),
+            1,
+        )
+        self.assertEqual(self.order_movements(order).count(), 1)
+
+    def test_cancelled_order_restoration_creates_cancellation_ledger(self):
+        order = self.create_order([(self.product, 3)])
+        deduct_stock_for_order(order_id=order.pk, customer=self.customer)
+        order.order_status = Order.Status.CANCELLED
+        order.save(update_fields=("order_status",))
+
+        movements = restore_stock_for_cancelled_order(
+            order_id=order.pk,
+            customer=self.customer,
+        )
+
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock_quantity, 10)
+        self.assertEqual(len(movements), 1)
+        deduction = self.order_movements(
+            order,
+            InventoryTransactionType.ORDER_DEDUCTED,
+        ).get()
+        restoration = self.order_movements(
+            order,
+            InventoryTransactionType.ORDER_CANCELLED,
+        ).get()
+        self.assertEqual(deduction.quantity, 3)
+        self.assertEqual(restoration.product, self.product)
+        self.assertEqual(restoration.quantity, 3)
+        self.assertEqual(restoration.previous_stock, 7)
+        self.assertEqual(restoration.new_stock, 10)
+        self.assertEqual(restoration.actor, self.customer)
+        self.assertEqual(restoration.actor_type, InventoryActorType.CUSTOMER)
+        self.assertEqual(
+            restoration.source,
+            InventorySource.ORDER_CANCELLATION,
+        )
+        self.assertEqual(self.order_movements(order).count(), 2)
+
+    def test_restoration_requires_matching_checkout_deductions(self):
+        order = self.create_order(
+            [(self.product, 2)],
+            status=Order.Status.CANCELLED,
+        )
+
+        with self.assertRaises(ValidationError):
+            restore_stock_for_cancelled_order(
+                order_id=order.pk,
+                customer=self.customer,
+            )
+
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock_quantity, 10)
+        self.assertEqual(self.order_movements(order).count(), 0)
+
+    def test_repeated_restoration_does_not_create_second_movement(self):
+        order = self.create_order([(self.product, 2)])
+        deduct_stock_for_order(order_id=order.pk, customer=self.customer)
+        order.order_status = Order.Status.CANCELLED
+        order.save(update_fields=("order_status",))
+        restore_stock_for_cancelled_order(
+            order_id=order.pk,
+            customer=self.customer,
+        )
+
+        with self.assertRaises(ValidationError):
+            restore_stock_for_cancelled_order(
+                order_id=order.pk,
+                customer=self.customer,
+            )
+
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock_quantity, 10)
+        self.assertEqual(
+            self.order_movements(
+                order,
+                InventoryTransactionType.ORDER_DEDUCTED,
+            ).count(),
+            1,
+        )
+        self.assertEqual(
+            self.order_movements(
+                order,
+                InventoryTransactionType.ORDER_CANCELLED,
+            ).count(),
+            1,
+        )
+        self.assertEqual(self.order_movements(order).count(), 2)
+
+    def test_restoration_rejects_order_not_in_cancelled_status(self):
+        order = self.create_order([(self.product, 2)])
+        deduct_stock_for_order(order_id=order.pk, customer=self.customer)
+
+        with self.assertRaises(ValidationError):
+            restore_stock_for_cancelled_order(
+                order_id=order.pk,
+                customer=self.customer,
+            )
+
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock_quantity, 8)
+        self.assertEqual(
+            self.order_movements(
+                order,
+                InventoryTransactionType.ORDER_DEDUCTED,
+            ).count(),
+            1,
+        )
+        self.assertEqual(
+            self.order_movements(
+                order,
+                InventoryTransactionType.ORDER_CANCELLED,
+            ).count(),
+            0,
+        )
+
+    def test_restoration_rejects_another_customers_order(self):
+        order = self.create_order([(self.product, 2)])
+        deduct_stock_for_order(order_id=order.pk, customer=self.customer)
+        order.order_status = Order.Status.CANCELLED
+        order.save(update_fields=("order_status",))
+
+        with self.assertRaises(Http404):
+            restore_stock_for_cancelled_order(
+                order_id=order.pk,
+                customer=self.other_customer,
+            )
+
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock_quantity, 8)
+        self.assertEqual(
+            self.order_movements(
+                order,
+                InventoryTransactionType.ORDER_DEDUCTED,
+            ).count(),
+            1,
+        )
+        self.assertEqual(
+            self.order_movements(
+                order,
+                InventoryTransactionType.ORDER_CANCELLED,
+            ).count(),
+            0,
+        )
+
+    def test_multi_product_ledger_failure_rolls_back_stock_and_movements(self):
+        second_product = self.create_product(
+            slug="order-inventory-rollback-product",
+            sku="ORDER-INVENTORY-003",
+            stock=6,
+        )
+        order = self.create_order(
+            [(self.product, 2), (second_product, 3)]
+        )
+        original_ledger_counts = {
+            self.product.pk: self.product_ledger_count(self.product),
+            second_product.pk: self.product_ledger_count(second_product),
+        }
+
+        def fail_second_order_movement(sender, instance, created, **kwargs):
+            if (
+                created
+                and instance.order_id == order.pk
+                and instance.product_id == second_product.pk
+                and instance.transaction_type
+                == InventoryTransactionType.ORDER_DEDUCTED
+            ):
+                raise RuntimeError("Simulated order ledger failure.")
+
+        post_save.connect(
+            fail_second_order_movement,
+            sender=InventoryTransaction,
+            weak=False,
+            dispatch_uid="products.tests.fail_second_order_movement",
+        )
+        try:
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Simulated order ledger failure",
+            ):
+                deduct_stock_for_order(
+                    order_id=order.pk,
+                    customer=self.customer,
+                )
+        finally:
+            post_save.disconnect(
+                sender=InventoryTransaction,
+                dispatch_uid="products.tests.fail_second_order_movement",
+            )
+
+        self.product.refresh_from_db()
+        second_product.refresh_from_db()
+        self.assertEqual(self.product.stock_quantity, 10)
+        self.assertEqual(second_product.stock_quantity, 6)
+        self.assertEqual(
+            self.product_ledger_count(self.product),
+            original_ledger_counts[self.product.pk],
+        )
+        self.assertEqual(
+            self.product_ledger_count(second_product),
+            original_ledger_counts[second_product.pk],
+        )
+        self.assertEqual(self.order_movements(order).count(), 0)
 
 
 class SeedSampleProductsCommandTests(TestCase):

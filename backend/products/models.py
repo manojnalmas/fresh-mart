@@ -427,6 +427,10 @@ class InventoryTransaction(models.Model):
                 fields=("product", "principal_key", "idempotency_key"),
                 name="inv_tx_product_idempotency_unique",
             ),
+            models.UniqueConstraint(
+                fields=("order", "product", "transaction_type"),
+                name="inv_tx_order_product_type_unique",
+            ),
             models.CheckConstraint(
                 condition=Q(quantity__gt=0),
                 name="inv_tx_quantity_positive",

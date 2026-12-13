@@ -7,6 +7,7 @@ from django.core.exceptions import (
     ValidationError,
 )
 from django.db import IntegrityError, connection, models, transaction
+from django.http import Http404
 from django.utils import timezone
 
 from .idempotency import (
@@ -92,6 +93,13 @@ def _apply_stock_change_with_ledger(
             expected_previous_stock >= quantity
             and new_stock == expected_previous_stock - quantity
         )
+    elif transaction_type == InventoryTransactionType.ORDER_DEDUCTED:
+        valid_arithmetic = (
+            expected_previous_stock >= quantity
+            and new_stock == expected_previous_stock - quantity
+        )
+    elif transaction_type == InventoryTransactionType.ORDER_CANCELLED:
+        valid_arithmetic = new_stock == expected_previous_stock + quantity
     elif transaction_type == InventoryTransactionType.ADMIN_ADJUSTMENT:
         valid_arithmetic = (
             new_stock != expected_previous_stock
@@ -193,6 +201,58 @@ def _apply_stock_change_with_ledger(
             raise ValidationError(
                 {"request_fingerprint": "The request fingerprint is invalid."}
             )
+    elif source in (
+        InventorySource.ORDER_CHECKOUT,
+        InventorySource.ORDER_CANCELLATION,
+    ):
+        if (
+            not getattr(actor, "is_authenticated", False)
+            or actor_type != InventoryActorType.CUSTOMER
+        ):
+            raise PermissionDenied(
+                "Customer authentication is required for order stock movements."
+            )
+        if order is None or order.pk is None or order._state.adding:
+            raise ValidationError(
+                {"order": "A saved order is required for this stock movement."}
+            )
+        if order._state.db != using:
+            raise ValidationError(
+                {"order": "The order and product must use the same database."}
+            )
+        if order.customer_id != actor.pk:
+            raise PermissionDenied(
+                "Customers may only change stock for their own orders."
+            )
+
+        expected_transaction_type = (
+            InventoryTransactionType.ORDER_DEDUCTED
+            if source == InventorySource.ORDER_CHECKOUT
+            else InventoryTransactionType.ORDER_CANCELLED
+        )
+        if transaction_type != expected_transaction_type:
+            raise ValidationError(
+                {"transaction_type": "The order source does not match the transaction."}
+            )
+        if any(value is not None for value in idempotency_values):
+            raise ValidationError(
+                {
+                    "idempotency_key": (
+                        "Order stock movements cannot use admin idempotency fields."
+                    )
+                }
+            )
+        if not order.items.filter(
+            product_id=product.pk,
+            quantity=quantity,
+        ).exists():
+            raise ValidationError(
+                {
+                    "quantity": (
+                        "The product and quantity must match an item on the order."
+                    )
+                }
+            )
     else:
         raise ValidationError(
             {"source": "This stock source is not supported by this operation."}
@@ -246,6 +306,219 @@ def _apply_stock_change_with_ledger(
     product.stock_quantity = new_stock
     product.updated_at = updated_at
     return inventory_transaction
+
+
+def _validate_order_id(order_id):
+    if (
+        isinstance(order_id, bool)
+        or not isinstance(order_id, int)
+        or order_id < 1
+    ):
+        raise ValidationError({"order_id": "Must be a positive integer."})
+
+
+def _lock_customer_order(*, order_id, customer):
+    if not getattr(customer, "is_authenticated", False):
+        raise PermissionDenied("Authentication is required for order stock movements.")
+    _validate_order_id(order_id)
+
+    from orders.models import Order
+
+    order = (
+        Order.objects.select_for_update()
+        .filter(pk=order_id, customer_id=customer.pk)
+        .first()
+    )
+    if order is None:
+        raise Http404("Order not found.")
+    return order
+
+
+def _lock_order_items(order):
+    from orders.models import OrderItem
+
+    items = list(
+        OrderItem.objects.select_for_update()
+        .filter(order=order)
+        .order_by("product_id", "pk")
+    )
+    if not items:
+        raise ValidationError({"order": "The order has no items."})
+
+    product_ids = [item.product_id for item in items]
+    if len(set(product_ids)) != len(product_ids):
+        raise ValidationError(
+            {"order": "An order cannot contain duplicate product items."}
+        )
+    for item in items:
+        if (
+            isinstance(item.quantity, bool)
+            or not isinstance(item.quantity, int)
+            or item.quantity < 1
+        ):
+            raise ValidationError(
+                {"quantity": "Order item quantities must be positive integers."}
+            )
+    return items
+
+
+def _lock_order_products(items, *, require_active):
+    product_ids = [item.product_id for item in items]
+    products = list(
+        Product.objects.select_for_update()
+        .select_related("category")
+        .filter(pk__in=product_ids)
+        .order_by("pk")
+    )
+    products_by_id = {product.pk: product for product in products}
+    if len(products_by_id) != len(product_ids):
+        raise ValidationError(
+            {"product": "An order item references a missing product."}
+        )
+    if require_active and any(
+        not product.is_active or not product.category.is_active
+        for product in products
+    ):
+        raise ValidationError(
+            {"product": "The order contains an inactive product."}
+        )
+    return products_by_id
+
+
+def _lock_order_inventory_movements(order, transaction_types):
+    return list(
+        InventoryTransaction.objects.select_for_update()
+        .filter(
+            order=order,
+            transaction_type__in=transaction_types,
+        )
+        .order_by("product_id", "transaction_type", "pk")
+    )
+
+
+@transaction.atomic
+def deduct_stock_for_order(*, order_id, customer):
+    from orders.models import Order
+
+    order = _lock_customer_order(order_id=order_id, customer=customer)
+    if order.order_status != Order.Status.PENDING:
+        raise ValidationError(
+            {"order_status": "Only pending orders can have stock deducted."}
+        )
+
+    existing_movements = _lock_order_inventory_movements(
+        order,
+        (
+            InventoryTransactionType.ORDER_DEDUCTED,
+            InventoryTransactionType.ORDER_CANCELLED,
+        ),
+    )
+    if existing_movements:
+        raise ValidationError(
+            {"order": "Stock has already been moved for this order."}
+        )
+
+    items = _lock_order_items(order)
+    products_by_id = _lock_order_products(items, require_active=True)
+    for item in items:
+        product = products_by_id[item.product_id]
+        if product.stock_quantity < item.quantity:
+            raise ValidationError(
+                {
+                    "quantity": (
+                        f"Insufficient stock for product {product.pk}."
+                    )
+                }
+            )
+
+    movements = []
+    for item in items:
+        product = products_by_id[item.product_id]
+        movements.append(
+            _apply_stock_change_with_ledger(
+                product=product,
+                expected_previous_stock=product.stock_quantity,
+                new_stock=product.stock_quantity - item.quantity,
+                transaction_type=InventoryTransactionType.ORDER_DEDUCTED,
+                quantity=item.quantity,
+                reason="Customer order checkout",
+                actor=customer,
+                actor_type=InventoryActorType.CUSTOMER,
+                source=InventorySource.ORDER_CHECKOUT,
+                order=order,
+            )
+        )
+    return movements
+
+
+@transaction.atomic
+def restore_stock_for_cancelled_order(*, order_id, customer):
+    from orders.models import Order
+
+    order = _lock_customer_order(order_id=order_id, customer=customer)
+    if order.order_status != Order.Status.CANCELLED:
+        raise ValidationError(
+            {"order_status": "Only cancelled orders can have stock restored."}
+        )
+
+    items = _lock_order_items(order)
+    products_by_id = _lock_order_products(items, require_active=False)
+    deductions = _lock_order_inventory_movements(
+        order,
+        (InventoryTransactionType.ORDER_DEDUCTED,),
+    )
+    restorations = _lock_order_inventory_movements(
+        order,
+        (InventoryTransactionType.ORDER_CANCELLED,),
+    )
+    if restorations:
+        raise ValidationError(
+            {"order": "Stock has already been restored for this order."}
+        )
+
+    deductions_by_product = {
+        movement.product_id: movement
+        for movement in deductions
+    }
+    if (
+        len(deductions_by_product) != len(deductions)
+        or set(deductions_by_product) != set(products_by_id)
+    ):
+        raise ValidationError(
+            {"order": "Matching checkout stock deductions were not found."}
+        )
+
+    for item in items:
+        deduction = deductions_by_product[item.product_id]
+        if (
+            deduction.quantity != item.quantity
+            or deduction.source != InventorySource.ORDER_CHECKOUT
+            or deduction.actor_type != InventoryActorType.CUSTOMER
+            or deduction.actor_id != customer.pk
+        ):
+            raise ValidationError(
+                {"order": "The checkout stock ledger does not match the order."}
+            )
+
+    movements = []
+    for item in items:
+        product = products_by_id[item.product_id]
+        deduction = deductions_by_product[item.product_id]
+        movements.append(
+            _apply_stock_change_with_ledger(
+                product=product,
+                expected_previous_stock=product.stock_quantity,
+                new_stock=product.stock_quantity + deduction.quantity,
+                transaction_type=InventoryTransactionType.ORDER_CANCELLED,
+                quantity=deduction.quantity,
+                reason="Customer order cancellation",
+                actor=customer,
+                actor_type=InventoryActorType.CUSTOMER,
+                source=InventorySource.ORDER_CANCELLATION,
+                order=order,
+            )
+        )
+    return movements
 
 
 @transaction.atomic
