@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.http import Http404
 from django.test import SimpleTestCase, TestCase
 from django.urls import reverse
@@ -27,13 +27,17 @@ from products.services import (
     deduct_stock_for_order,
 )
 
-from .models import DeliveryAddress, Order, OrderItem
+from .models import DeliveryAddress, Order, OrderAuditLog, OrderItem
 from .serializers import (
     CheckoutOrderItemSerializer,
     CheckoutOrderResponseSerializer,
     CheckoutRequestSerializer,
 )
-from .services import _create_checkout_fingerprint, create_order_from_cart
+from .services import (
+    _create_checkout_fingerprint,
+    cancel_order,
+    create_order_from_cart,
+)
 
 
 class CheckoutSerializerTests(SimpleTestCase):
@@ -403,6 +407,43 @@ class CheckoutServiceTests(TestCase):
             idempotency_key=idempotency_key,
         )
 
+    def create_order_for_cancellation(
+        self,
+        *,
+        customer=None,
+        status=Order.Status.PENDING,
+        items=None,
+    ):
+        customer = customer or self.customer
+        if customer == self.customer:
+            address = self.address
+        else:
+            address = self.create_address(
+                user=customer,
+                suffix=f"customer-{customer.pk}",
+            )
+
+        order_items = items or [(self.apples, 1)]
+        for product, quantity in order_items:
+            add_cart_item(
+                user=customer,
+                product_id=product.pk,
+                quantity=quantity,
+            )
+
+        order = create_order_from_cart(
+            customer=customer,
+            delivery_address_id=address.pk,
+            idempotency_key=(
+                f"cancel-order-test-{customer.pk}-"
+                f"{Order.objects.filter(customer=customer).count()}"
+            ),
+        )
+        if status != Order.Status.PENDING:
+            order.order_status = status
+            order.save(update_fields=("order_status",))
+        return order
+
     def test_checkout_creates_pending_cod_order(self):
         self.add_to_cart()
 
@@ -668,6 +709,254 @@ class CheckoutServiceTests(TestCase):
 
         self.assertEqual(Order.objects.filter(customer=self.customer).count(), 1)
 
+    def test_customer_can_cancel_pending_order_and_create_audit_log(self):
+        order = self.create_order_for_cancellation()
+
+        cancelled_order = cancel_order(
+            order_id=order.pk,
+            customer=self.customer,
+        )
+
+        order.refresh_from_db()
+        self.assertEqual(cancelled_order.pk, order.pk)
+        self.assertEqual(order.order_status, Order.Status.CANCELLED)
+        self.assertEqual(
+            OrderAuditLog.objects.filter(order=order).count(),
+            1,
+        )
+        audit_log = OrderAuditLog.objects.get(order=order)
+        self.assertEqual(
+            audit_log.change_type,
+            OrderAuditLog.ChangeType.ORDER_STATUS,
+        )
+        self.assertEqual(
+            audit_log.previous_value,
+            Order.Status.PENDING,
+        )
+        self.assertEqual(audit_log.new_value, Order.Status.CANCELLED)
+        self.assertEqual(audit_log.actor, self.customer)
+        self.assertEqual(
+            audit_log.actor_type,
+            OrderAuditLog.ActorType.CUSTOMER,
+        )
+        self.assertEqual(audit_log.reason, "CUSTOMER_CANCELLATION")
+
+    def test_customer_can_cancel_confirmed_order(self):
+        order = self.create_order_for_cancellation(
+            status=Order.Status.CONFIRMED,
+        )
+
+        cancelled_order = cancel_order(
+            order_id=order.pk,
+            customer=self.customer,
+        )
+
+        order.refresh_from_db()
+        self.assertEqual(cancelled_order.order_status, Order.Status.CANCELLED)
+        self.assertEqual(order.order_status, Order.Status.CANCELLED)
+        audit_log = OrderAuditLog.objects.get(order=order)
+        self.assertEqual(
+            audit_log.previous_value,
+            Order.Status.CONFIRMED,
+        )
+        self.assertEqual(audit_log.new_value, Order.Status.CANCELLED)
+
+    def test_cancelling_another_customers_order_returns_not_found(self):
+        other_order = self.create_order_for_cancellation(
+            customer=self.other_customer,
+        )
+
+        with self.assertRaises(Http404):
+            cancel_order(
+                order_id=other_order.pk,
+                customer=self.customer,
+            )
+
+        other_order.refresh_from_db()
+        self.assertEqual(other_order.order_status, Order.Status.PENDING)
+        self.assertFalse(
+            OrderAuditLog.objects.filter(order=other_order).exists()
+        )
+
+    def test_shipped_order_cannot_be_cancelled(self):
+        order = self.create_order_for_cancellation(
+            status=Order.Status.SHIPPED,
+        )
+        self.apples.refresh_from_db()
+        stock_before_cancellation = self.apples.stock_quantity
+
+        with self.assertRaises(ValidationError):
+            cancel_order(order_id=order.pk, customer=self.customer)
+
+        order.refresh_from_db()
+        self.apples.refresh_from_db()
+        self.assertEqual(order.order_status, Order.Status.SHIPPED)
+        self.assertEqual(self.apples.stock_quantity, stock_before_cancellation)
+        self.assertFalse(
+            OrderAuditLog.objects.filter(order=order).exists()
+        )
+
+    def test_delivered_order_cannot_be_cancelled(self):
+        order = self.create_order_for_cancellation(
+            status=Order.Status.DELIVERED,
+        )
+        self.apples.refresh_from_db()
+        stock_before_cancellation = self.apples.stock_quantity
+
+        with self.assertRaises(ValidationError):
+            cancel_order(order_id=order.pk, customer=self.customer)
+
+        order.refresh_from_db()
+        self.apples.refresh_from_db()
+        self.assertEqual(order.order_status, Order.Status.DELIVERED)
+        self.assertEqual(self.apples.stock_quantity, stock_before_cancellation)
+        self.assertFalse(
+            OrderAuditLog.objects.filter(order=order).exists()
+        )
+
+    def test_repeated_cancellation_does_not_restore_stock_twice(self):
+        order = self.create_order_for_cancellation(
+            items=[(self.apples, 2)],
+        )
+
+        cancel_order(order_id=order.pk, customer=self.customer)
+        self.apples.refresh_from_db()
+        stock_after_cancellation = self.apples.stock_quantity
+
+        with self.assertRaises(ValidationError):
+            cancel_order(order_id=order.pk, customer=self.customer)
+
+        self.apples.refresh_from_db()
+        self.assertEqual(
+            self.apples.stock_quantity,
+            stock_after_cancellation,
+        )
+        self.assertEqual(
+            InventoryTransaction.objects.filter(
+                order=order,
+                transaction_type=InventoryTransactionType.ORDER_CANCELLED,
+            ).count(),
+            1,
+        )
+        self.assertEqual(
+            OrderAuditLog.objects.filter(order=order).count(),
+            1,
+        )
+
+    def test_cancellation_restores_each_product_and_creates_one_ledger_entry(
+        self,
+    ):
+        order = self.create_order_for_cancellation(
+            items=[(self.apples, 3), (self.bananas, 2)],
+        )
+
+        cancel_order(order_id=order.pk, customer=self.customer)
+
+        self.apples.refresh_from_db()
+        self.bananas.refresh_from_db()
+        self.assertEqual(self.apples.stock_quantity, 20)
+        self.assertEqual(self.bananas.stock_quantity, 20)
+        cancellation_entries = InventoryTransaction.objects.filter(
+            order=order,
+            transaction_type=InventoryTransactionType.ORDER_CANCELLED,
+        )
+        self.assertEqual(cancellation_entries.count(), 2)
+        for item in order.items.all():
+            entry = cancellation_entries.get(product=item.product)
+            self.assertEqual(entry.quantity, item.quantity)
+            self.assertEqual(
+                entry.new_stock,
+                entry.previous_stock + item.quantity,
+            )
+
+    def test_stock_restoration_failure_rolls_back_status_and_audit_log(self):
+        order = self.create_order_for_cancellation(
+            items=[(self.apples, 2)],
+        )
+        self.apples.refresh_from_db()
+        stock_before_cancellation = self.apples.stock_quantity
+
+        with patch(
+            "products.services.restore_stock_for_cancelled_order",
+            side_effect=RuntimeError("Stock restoration failed"),
+        ) as mocked_restoration:
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Stock restoration failed",
+            ):
+                cancel_order(
+                    order_id=order.pk,
+                    customer=self.customer,
+                )
+
+        mocked_restoration.assert_called_once_with(
+            order_id=order.pk,
+            customer=self.customer,
+        )
+        order.refresh_from_db()
+        self.apples.refresh_from_db()
+        self.assertEqual(order.order_status, Order.Status.PENDING)
+        self.assertEqual(self.apples.stock_quantity, stock_before_cancellation)
+        self.assertFalse(
+            OrderAuditLog.objects.filter(order=order).exists()
+        )
+        self.assertFalse(
+            InventoryTransaction.objects.filter(
+                order=order,
+                transaction_type=InventoryTransactionType.ORDER_CANCELLED,
+            ).exists()
+        )
+
+    def test_audit_log_failure_rolls_back_status_and_preserves_stock(self):
+        order = self.create_order_for_cancellation(
+            items=[(self.apples, 2)],
+        )
+        self.apples.refresh_from_db()
+        stock_before_cancellation = self.apples.stock_quantity
+
+        with patch(
+            "orders.models.OrderAuditLog.objects.create",
+            side_effect=RuntimeError("Audit log creation failed"),
+        ) as mocked_audit_creation:
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Audit log creation failed",
+            ):
+                cancel_order(
+                    order_id=order.pk,
+                    customer=self.customer,
+                )
+
+        mocked_audit_creation.assert_called_once()
+        order.refresh_from_db()
+        self.apples.refresh_from_db()
+        self.assertEqual(order.order_status, Order.Status.PENDING)
+        self.assertEqual(self.apples.stock_quantity, stock_before_cancellation)
+        self.assertFalse(
+            OrderAuditLog.objects.filter(order=order).exists()
+        )
+        self.assertFalse(
+            InventoryTransaction.objects.filter(
+                order=order,
+                transaction_type=InventoryTransactionType.ORDER_CANCELLED,
+            ).exists()
+        )
+
+    def test_unauthenticated_customer_cannot_cancel_an_order(self):
+        order = self.create_order_for_cancellation()
+
+        with self.assertRaises(PermissionDenied):
+            cancel_order(
+                order_id=order.pk,
+                customer=SimpleNamespace(is_authenticated=False),
+            )
+
+        order.refresh_from_db()
+        self.assertEqual(order.order_status, Order.Status.PENDING)
+        self.assertFalse(
+            OrderAuditLog.objects.filter(order=order).exists()
+        )
+
     def checkout_with_items(self, *, idempotency_key):
         self.add_to_cart(quantity=2)
         return self.checkout(idempotency_key=idempotency_key)
@@ -838,6 +1127,42 @@ class CheckoutAPITests(TestCase):
             "orders_checkout:order-detail",
             kwargs={"pk": order_id},
         )
+
+    def order_cancel_url(self, order_id):
+        return reverse(
+            "orders_checkout:order-cancel",
+            kwargs={"pk": order_id},
+        )
+
+    def post_cancel_order(
+        self,
+        order_id,
+        *,
+        client=None,
+        send_csrf_token=True,
+    ):
+        client = client or self.client
+        headers = {}
+        if send_csrf_token:
+            csrf_cookie = client.cookies.get("csrftoken")
+            if csrf_cookie is not None:
+                headers["HTTP_X_CSRFTOKEN"] = csrf_cookie.value
+
+        return client.post(
+            self.order_cancel_url(order_id),
+            {},
+            format="json",
+            **headers,
+        )
+
+    def create_order_with_items(self, items, *, idempotency_key):
+        for product, quantity in items:
+            self.add_to_cart(product, quantity=quantity)
+
+        response = self.post_checkout(idempotency_key=idempotency_key)
+
+        self.assertEqual(response.status_code, 201, response.data)
+        return Order.objects.get(pk=response.data["id"])
 
     def test_checkout_requires_authentication(self):
         client = APIClient()
@@ -1273,6 +1598,229 @@ class CheckoutAPITests(TestCase):
         ):
             with self.subTest(field=field):
                 self.assertNotIn(field, response.data)
+
+    def test_order_cancellation_requires_authentication(self):
+        order = self.create_order_for_customer()
+        client = APIClient()
+        client.get("/api/v1/auth/csrf/")
+
+        response = self.post_cancel_order(
+            order.pk,
+            client=client,
+            send_csrf_token=False,
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_order_cancellation_requires_csrf_token(self):
+        order = self.create_order_for_customer()
+        client = self.authenticated_client(
+            self.customer,
+            enforce_csrf_checks=True,
+        )
+
+        response = self.post_cancel_order(
+            order.pk,
+            client=client,
+            send_csrf_token=False,
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_customer_can_cancel_own_pending_order_through_the_api(self):
+        order = self.create_order_for_customer(quantity=2)
+        self.apples.refresh_from_db()
+        stock_after_checkout = self.apples.stock_quantity
+
+        response = self.post_cancel_order(order.pk)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["id"], order.pk)
+        self.assertEqual(response.data["order_number"], order.order_number)
+        self.assertEqual(
+            response.data["order_status"],
+            Order.Status.CANCELLED,
+        )
+        self.assertEqual(len(response.data["items"]), 1)
+        order.refresh_from_db()
+        self.apples.refresh_from_db()
+        self.assertEqual(order.order_status, Order.Status.CANCELLED)
+        self.assertEqual(self.apples.stock_quantity, stock_after_checkout + 2)
+
+    def test_customer_can_cancel_own_confirmed_order_through_the_api(self):
+        order = self.create_order_for_customer()
+        order.order_status = Order.Status.CONFIRMED
+        order.save(update_fields=("order_status",))
+
+        response = self.post_cancel_order(order.pk)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.data["order_status"],
+            Order.Status.CANCELLED,
+        )
+
+    def test_customer_cannot_cancel_another_customers_order(self):
+        other_order = self.create_order_for_customer(self.other_customer)
+
+        response = self.post_cancel_order(other_order.pk)
+
+        self.assertEqual(response.status_code, 404)
+        other_order.refresh_from_db()
+        self.assertEqual(other_order.order_status, Order.Status.PENDING)
+
+    def test_cancelling_a_nonexistent_order_returns_not_found(self):
+        largest_order_id = (
+            Order.objects.order_by("-pk")
+            .values_list("pk", flat=True)
+            .first()
+            or 0
+        )
+
+        response = self.post_cancel_order(largest_order_id + 1)
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_shipped_order_cannot_be_cancelled_through_the_api(self):
+        order = self.create_order_for_customer()
+        order.order_status = Order.Status.SHIPPED
+        order.save(update_fields=("order_status",))
+        self.apples.refresh_from_db()
+        stock_after_checkout = self.apples.stock_quantity
+
+        response = self.post_cancel_order(order.pk)
+
+        self.assertEqual(response.status_code, 400)
+        order.refresh_from_db()
+        self.apples.refresh_from_db()
+        self.assertEqual(order.order_status, Order.Status.SHIPPED)
+        self.assertEqual(self.apples.stock_quantity, stock_after_checkout)
+
+    def test_delivered_order_cannot_be_cancelled_through_the_api(self):
+        order = self.create_order_for_customer()
+        order.order_status = Order.Status.DELIVERED
+        order.save(update_fields=("order_status",))
+        self.apples.refresh_from_db()
+        stock_after_checkout = self.apples.stock_quantity
+
+        response = self.post_cancel_order(order.pk)
+
+        self.assertEqual(response.status_code, 400)
+        order.refresh_from_db()
+        self.apples.refresh_from_db()
+        self.assertEqual(order.order_status, Order.Status.DELIVERED)
+        self.assertEqual(self.apples.stock_quantity, stock_after_checkout)
+
+    def test_repeated_api_cancellation_does_not_restore_or_audit_twice(self):
+        order = self.create_order_for_customer(quantity=2)
+
+        first_response = self.post_cancel_order(order.pk)
+        self.assertEqual(first_response.status_code, 200)
+        self.apples.refresh_from_db()
+        stock_after_cancellation = self.apples.stock_quantity
+
+        second_response = self.post_cancel_order(order.pk)
+
+        self.assertEqual(second_response.status_code, 400)
+        self.apples.refresh_from_db()
+        self.assertEqual(
+            self.apples.stock_quantity,
+            stock_after_cancellation,
+        )
+        self.assertEqual(
+            InventoryTransaction.objects.filter(
+                order=order,
+                transaction_type=InventoryTransactionType.ORDER_CANCELLED,
+            ).count(),
+            1,
+        )
+        self.assertEqual(
+            OrderAuditLog.objects.filter(order=order).count(),
+            1,
+        )
+
+    def test_api_cancellation_creates_one_ledger_entry_per_order_item(self):
+        order = self.create_order_with_items(
+            [(self.apples, 2), (self.bananas, 3)],
+            idempotency_key="cancel-api-multiple-items",
+        )
+
+        response = self.post_cancel_order(order.pk)
+
+        self.assertEqual(response.status_code, 200)
+        cancellation_entries = InventoryTransaction.objects.filter(
+            order=order,
+            transaction_type=InventoryTransactionType.ORDER_CANCELLED,
+        )
+        self.assertEqual(
+            cancellation_entries.count(),
+            order.items.count(),
+        )
+        for item in order.items.all():
+            entry = cancellation_entries.get(product=item.product)
+            self.assertEqual(entry.quantity, item.quantity)
+
+    def test_api_cancellation_creates_one_customer_status_audit_log(self):
+        order = self.create_order_for_customer()
+
+        response = self.post_cancel_order(order.pk)
+
+        self.assertEqual(response.status_code, 200)
+        audit_logs = OrderAuditLog.objects.filter(order=order)
+        self.assertEqual(audit_logs.count(), 1)
+        audit_log = audit_logs.get()
+        self.assertEqual(
+            audit_log.change_type,
+            OrderAuditLog.ChangeType.ORDER_STATUS,
+        )
+        self.assertEqual(
+            audit_log.previous_value,
+            Order.Status.PENDING,
+        )
+        self.assertEqual(audit_log.new_value, Order.Status.CANCELLED)
+        self.assertEqual(audit_log.actor, self.customer)
+        self.assertEqual(
+            audit_log.actor_type,
+            OrderAuditLog.ActorType.CUSTOMER,
+        )
+        self.assertEqual(audit_log.reason, "CUSTOMER_CANCELLATION")
+
+    def test_stock_restoration_failure_returns_server_error_and_rolls_back(
+        self,
+    ):
+        order = self.create_order_for_customer(quantity=2)
+        self.apples.refresh_from_db()
+        stock_after_checkout = self.apples.stock_quantity
+        client = self.authenticated_client(self.customer)
+        client.raise_request_exception = False
+
+        with patch(
+            "products.services.restore_stock_for_cancelled_order",
+            side_effect=RuntimeError("Stock restoration failed"),
+        ) as mocked_restoration:
+            response = self.post_cancel_order(
+                order.pk,
+                client=client,
+            )
+
+        self.assertEqual(response.status_code, 500)
+        mocked_restoration.assert_called_once_with(
+            order_id=order.pk,
+            customer=self.customer,
+        )
+        order.refresh_from_db()
+        self.apples.refresh_from_db()
+        self.assertEqual(order.order_status, Order.Status.PENDING)
+        self.assertEqual(self.apples.stock_quantity, stock_after_checkout)
+        self.assertFalse(
+            OrderAuditLog.objects.filter(order=order).exists()
+        )
+        self.assertFalse(
+            InventoryTransaction.objects.filter(
+                order=order,
+                transaction_type=InventoryTransactionType.ORDER_CANCELLED,
+            ).exists()
+        )
 
 
 class DeliveryAddressAPITests(TestCase):

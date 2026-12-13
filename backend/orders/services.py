@@ -302,6 +302,55 @@ def create_order_from_cart(*, customer, delivery_address_id, idempotency_key):
     return order
 
 
+@transaction.atomic
+def cancel_order(*, order_id, customer):
+    from .models import Order, OrderAuditLog
+    from products.services import restore_stock_for_cancelled_order
+
+    if not getattr(customer, "is_authenticated", False):
+        raise PermissionDenied("Authentication is required to cancel an order.")
+
+    order = (
+        Order.objects.select_for_update()
+        .filter(pk=order_id, customer=customer)
+        .first()
+    )
+    if order is None:
+        raise Http404("Order not found.")
+
+    if order.order_status not in (
+        Order.Status.PENDING,
+        Order.Status.CONFIRMED,
+    ):
+        raise ValidationError(
+            {
+                "order_status": (
+                    "Only pending or confirmed orders can be cancelled."
+                )
+            }
+        )
+
+    previous_status = order.order_status
+    order.order_status = Order.Status.CANCELLED
+    order.save(update_fields=("order_status", "updated_at"))
+
+    OrderAuditLog.objects.create(
+        order=order,
+        change_type=OrderAuditLog.ChangeType.ORDER_STATUS,
+        previous_value=previous_status,
+        new_value=Order.Status.CANCELLED,
+        actor=customer,
+        actor_type=OrderAuditLog.ActorType.CUSTOMER,
+        reason="CUSTOMER_CANCELLATION",
+    )
+
+    restore_stock_for_cancelled_order(
+        order_id=order.pk,
+        customer=customer,
+    )
+    return order
+
+
 def _require_authenticated_user(user):
     if not getattr(user, "is_authenticated", False):
         raise PermissionDenied(

@@ -82,6 +82,22 @@ class OrderDetailAPIView(AuthenticatedDeliveryAddressAPIView):
         return Response(OrderDetailSerializer(order).data)
 
 
+class CancelOrderAPIView(AuthenticatedDeliveryAddressAPIView):
+    def post(self, request, pk):
+        try:
+            order = services.cancel_order(
+                order_id=pk,
+                customer=request.user,
+            )
+        except DjangoValidationError as exc:
+            _raise_api_validation_error(exc)
+
+        return Response(
+            OrderDetailSerializer(order).data,
+            status=status.HTTP_200_OK,
+        )
+
+
 class DeliveryAddressListCreateView(AuthenticatedDeliveryAddressAPIView):
     def get(self, request):
         addresses = DeliveryAddress.objects.filter(user=request.user)
