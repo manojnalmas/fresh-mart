@@ -213,3 +213,53 @@ class OrderDetailSerializer(OrderHistorySerializer):
             "delivery_landmark",
         )
         read_only_fields = fields
+
+
+class AdminOrderListSerializer(serializers.ModelSerializer):
+    customer_email = serializers.EmailField(
+        source="customer.email",
+        read_only=True,
+    )
+    subtotal = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+    shipping_amount = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+    tax_amount = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+    discount_amount = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+    total_amount = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+
+    class Meta:
+        model = Order
+        fields = (
+            "id",
+            "order_number",
+            "customer_email",
+            "order_status",
+            "payment_method",
+            "payment_status",
+            "subtotal",
+            "shipping_amount",
+            "tax_amount",
+            "discount_amount",
+            "total_amount",
+            "created_at",
+        )
+        read_only_fields = fields

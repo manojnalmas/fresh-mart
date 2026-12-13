@@ -4,7 +4,7 @@ from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_protect
 from rest_framework import serializers, status
 from rest_framework.authentication import SessionAuthentication
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -14,6 +14,7 @@ from .serializers import (
     CheckoutOrderResponseSerializer,
     CheckoutRequestSerializer,
     DeliveryAddressSerializer,
+    AdminOrderListSerializer,
     OrderDetailSerializer,
     OrderHistorySerializer,
 )
@@ -32,6 +33,14 @@ def _raise_api_validation_error(error):
 class AuthenticatedDeliveryAddressAPIView(APIView):
     authentication_classes = (SessionAuthentication,)
     permission_classes = (IsAuthenticated,)
+
+
+class IsStaffWithOrderViewPermission(IsAdminUser):
+    def has_permission(self, request, view):
+        return (
+            super().has_permission(request, view)
+            and request.user.has_perm("orders.view_order")
+        )
 
 
 class CheckoutAPIView(AuthenticatedDeliveryAddressAPIView):
@@ -68,6 +77,21 @@ class OrderHistoryAPIView(AuthenticatedDeliveryAddressAPIView):
             customer=request.user,
         ).order_by("-created_at", "-pk")
         serializer = OrderHistorySerializer(orders, many=True)
+        return Response(serializer.data)
+
+
+class AdminOrderListAPIView(AuthenticatedDeliveryAddressAPIView):
+    permission_classes = (
+        IsAuthenticated,
+        IsStaffWithOrderViewPermission,
+    )
+
+    def get(self, request):
+        orders = Order.objects.select_related("customer").order_by(
+            "-created_at",
+            "-pk",
+        )
+        serializer = AdminOrderListSerializer(orders, many=True)
         return Response(serializer.data)
 
 

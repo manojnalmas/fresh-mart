@@ -1122,6 +1122,16 @@ class CheckoutAPITests(TestCase):
     def order_history_url(self):
         return reverse("orders_checkout:order-history")
 
+    def admin_order_list_url(self):
+        return reverse("orders_checkout:admin-order-list")
+
+    def grant_order_view_permission(self, user):
+        permission = Permission.objects.get(
+            codename="view_order",
+            content_type__app_label="orders",
+        )
+        user.user_permissions.add(permission)
+
     def order_detail_url(self, order_id):
         return reverse(
             "orders_checkout:order-detail",
@@ -1821,6 +1831,83 @@ class CheckoutAPITests(TestCase):
                 transaction_type=InventoryTransactionType.ORDER_CANCELLED,
             ).exists()
         )
+
+    def test_admin_order_list_requires_authentication(self):
+        response = APIClient().get(self.admin_order_list_url())
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_nonstaff_user_cannot_access_admin_order_list(self):
+        self.grant_order_view_permission(self.customer)
+        client = self.authenticated_client(self.customer)
+
+        response = client.get(self.admin_order_list_url())
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_staff_without_order_view_permission_cannot_access_admin_list(self):
+        client = self.authenticated_client(self.stock_admin)
+
+        response = client.get(self.admin_order_list_url())
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_staff_with_order_view_permission_can_list_orders(self):
+        order = self.create_order_for_customer()
+        self.grant_order_view_permission(self.stock_admin)
+        client = self.authenticated_client(self.stock_admin)
+
+        response = client.get(self.admin_order_list_url())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.data), 1)
+        self.assertEqual(response.data[0]["id"], order.pk)
+        self.assertEqual(
+            response.data[0]["customer_email"],
+            self.customer.email,
+        )
+        self.assertEqual(response.data[0]["order_number"], order.order_number)
+        self.assertEqual(
+            response.data[0]["order_status"],
+            Order.Status.PENDING,
+        )
+        self.assertEqual(response.data[0]["payment_method"], "COD")
+        self.assertEqual(response.data[0]["payment_status"], "PENDING")
+        self.assertEqual(response.data[0]["subtotal"], "100.00")
+        self.assertEqual(response.data[0]["shipping_amount"], "40.00")
+        self.assertEqual(response.data[0]["tax_amount"], "0.00")
+        self.assertEqual(response.data[0]["discount_amount"], "0.00")
+        self.assertEqual(response.data[0]["total_amount"], "140.00")
+        self.assertIn("created_at", response.data[0])
+
+    def test_admin_order_list_returns_newest_orders_first(self):
+        older_order = self.create_order_for_customer()
+        newer_order = self.create_order_for_customer()
+        Order.objects.filter(pk=older_order.pk).update(
+            created_at=timezone.now() - timedelta(days=2),
+        )
+        Order.objects.filter(pk=newer_order.pk).update(
+            created_at=timezone.now() - timedelta(days=1),
+        )
+        self.grant_order_view_permission(self.stock_admin)
+        client = self.authenticated_client(self.stock_admin)
+
+        response = client.get(self.admin_order_list_url())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [item["id"] for item in response.data],
+            [newer_order.pk, older_order.pk],
+        )
+
+    def test_admin_order_list_returns_an_empty_list_when_no_orders_exist(self):
+        self.grant_order_view_permission(self.stock_admin)
+        client = self.authenticated_client(self.stock_admin)
+
+        response = client.get(self.admin_order_list_url())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, [])
 
 
 class DeliveryAddressAPITests(TestCase):
