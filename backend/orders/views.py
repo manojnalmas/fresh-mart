@@ -11,10 +11,11 @@ from rest_framework.views import APIView
 from . import services
 from .models import DeliveryAddress, Order
 from .serializers import (
+    AdminOrderDetailSerializer,
+    AdminOrderListSerializer,
     CheckoutOrderResponseSerializer,
     CheckoutRequestSerializer,
     DeliveryAddressSerializer,
-    AdminOrderListSerializer,
     OrderDetailSerializer,
     OrderHistorySerializer,
 )
@@ -92,6 +93,21 @@ class AdminOrderListAPIView(AuthenticatedDeliveryAddressAPIView):
             "-pk",
         )
         serializer = AdminOrderListSerializer(orders, many=True)
+        return Response(serializer.data)
+
+
+class AdminOrderDetailAPIView(AuthenticatedDeliveryAddressAPIView):
+    permission_classes = (
+        IsAuthenticated,
+        IsStaffWithOrderViewPermission,
+    )
+
+    def get(self, request, pk):
+        order = get_object_or_404(
+            Order.objects.select_related("customer").prefetch_related("items"),
+            pk=pk,
+        )
+        serializer = AdminOrderDetailSerializer(order)
         return Response(serializer.data)
 
 

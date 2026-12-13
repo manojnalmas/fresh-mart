@@ -263,3 +263,14 @@ class AdminOrderListSerializer(serializers.ModelSerializer):
             "created_at",
         )
         read_only_fields = fields
+
+
+class AdminOrderDetailSerializer(OrderDetailSerializer):
+    customer_email = serializers.EmailField(
+        source="customer.email",
+        read_only=True,
+    )
+
+    class Meta(OrderDetailSerializer.Meta):
+        fields = OrderDetailSerializer.Meta.fields + ("customer_email",)
+        read_only_fields = fields

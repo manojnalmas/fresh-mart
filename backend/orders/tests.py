@@ -1125,6 +1125,12 @@ class CheckoutAPITests(TestCase):
     def admin_order_list_url(self):
         return reverse("orders_checkout:admin-order-list")
 
+    def admin_order_detail_url(self, order_id):
+        return reverse(
+            "orders_checkout:admin-order-detail",
+            kwargs={"pk": order_id},
+        )
+
     def grant_order_view_permission(self, user):
         permission = Permission.objects.get(
             codename="view_order",
@@ -1908,6 +1914,119 @@ class CheckoutAPITests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data, [])
+
+    def test_admin_order_detail_requires_authentication(self):
+        order = self.create_order_for_customer()
+
+        response = APIClient().get(self.admin_order_detail_url(order.pk))
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_nonstaff_user_cannot_access_admin_order_detail(self):
+        order = self.create_order_for_customer()
+        self.grant_order_view_permission(self.customer)
+        client = self.authenticated_client(self.customer)
+
+        response = client.get(self.admin_order_detail_url(order.pk))
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_staff_without_order_view_permission_cannot_access_admin_detail(
+        self,
+    ):
+        order = self.create_order_for_customer()
+        client = self.authenticated_client(self.stock_admin)
+
+        response = client.get(self.admin_order_detail_url(order.pk))
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_staff_with_permission_can_retrieve_admin_order_details(self):
+        order = self.create_order_for_customer(quantity=2)
+        self.grant_order_view_permission(self.stock_admin)
+        client = self.authenticated_client(self.stock_admin)
+
+        response = client.get(self.admin_order_detail_url(order.pk))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["id"], order.pk)
+        self.assertEqual(response.data["order_number"], order.order_number)
+        self.assertEqual(
+            response.data["customer_email"],
+            self.customer.email,
+        )
+        self.assertEqual(
+            response.data["order_status"],
+            Order.Status.PENDING,
+        )
+        self.assertEqual(response.data["payment_method"], "COD")
+        self.assertEqual(response.data["payment_status"], "PENDING")
+        self.assertEqual(response.data["subtotal"], "200.00")
+        self.assertEqual(response.data["shipping_amount"], "40.00")
+        self.assertEqual(response.data["tax_amount"], "0.00")
+        self.assertEqual(response.data["discount_amount"], "0.00")
+        self.assertEqual(response.data["total_amount"], "240.00")
+        self.assertIn("created_at", response.data)
+
+    def test_admin_order_detail_returns_not_found_for_invalid_id(self):
+        self.grant_order_view_permission(self.stock_admin)
+        client = self.authenticated_client(self.stock_admin)
+        largest_order_id = (
+            Order.objects.order_by("-pk")
+            .values_list("pk", flat=True)
+            .first()
+            or 0
+        )
+
+        response = client.get(
+            self.admin_order_detail_url(largest_order_id + 1)
+        )
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_admin_order_detail_includes_item_and_delivery_snapshots(self):
+        order = self.create_order_for_customer(quantity=2)
+        self.address.recipient_name = "Changed Recipient"
+        self.address.address_line1 = "Changed Street"
+        self.address.save(update_fields=("recipient_name", "address_line1"))
+        self.address.delete()
+        self.grant_order_view_permission(self.stock_admin)
+        client = self.authenticated_client(self.stock_admin)
+
+        response = client.get(self.admin_order_detail_url(order.pk))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.data["items"],
+            [
+                {
+                    "product_id": self.apples.pk,
+                    "product_name": "Fresh Apples",
+                    "product_sku": "CHECKOUT-API-APPLE",
+                    "unit_price": "100.00",
+                    "quantity": 2,
+                    "line_total": "200.00",
+                }
+            ],
+        )
+        self.assertEqual(
+            response.data["delivery_recipient_name"],
+            "Recipient home",
+        )
+        self.assertEqual(
+            response.data["delivery_phone_number"],
+            "9876543210",
+        )
+        self.assertEqual(
+            response.data["delivery_address_line1"],
+            "home street",
+        )
+        self.assertEqual(response.data["delivery_address_line2"], "")
+        self.assertEqual(response.data["delivery_city"], "Bengaluru")
+        self.assertEqual(response.data["delivery_state"], "Karnataka")
+        self.assertEqual(response.data["delivery_postal_code"], "560001")
+        self.assertEqual(response.data["delivery_country"], "India")
+        self.assertEqual(response.data["delivery_landmark"], "")
 
 
 class DeliveryAddressAPITests(TestCase):
