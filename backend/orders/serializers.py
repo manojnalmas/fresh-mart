@@ -79,6 +79,22 @@ class CheckoutRequestSerializer(serializers.Serializer):
         return super().to_internal_value(data)
 
 
+class OrderStatusUpdateSerializer(serializers.Serializer):
+    order_status = serializers.ChoiceField(choices=Order.Status.choices)
+
+    def to_internal_value(self, data):
+        if isinstance(data, Mapping):
+            unknown_fields = set(data) - set(self.fields)
+            if unknown_fields:
+                raise serializers.ValidationError(
+                    {
+                        field: ["Unknown field."]
+                        for field in sorted(unknown_fields)
+                    }
+                )
+        return super().to_internal_value(data)
+
+
 class CheckoutOrderItemSerializer(serializers.ModelSerializer):
     product_id = serializers.IntegerField(read_only=True)
     unit_price = serializers.DecimalField(

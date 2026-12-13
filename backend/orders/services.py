@@ -351,6 +351,55 @@ def cancel_order(*, order_id, customer):
     return order
 
 
+@transaction.atomic
+def update_order_status(*, order_id, admin, new_status):
+    from .models import Order, OrderAuditLog
+
+    has_perm = getattr(admin, "has_perm", None)
+    if (
+        not getattr(admin, "is_authenticated", False)
+        or not getattr(admin, "is_staff", False)
+        or not callable(has_perm)
+        or not has_perm("orders.change_order")
+    ):
+        raise PermissionDenied(
+            "Only authorized staff can update order status."
+        )
+
+    order = (
+        Order.objects.select_for_update()
+        .filter(pk=order_id)
+        .first()
+    )
+    if order is None:
+        raise Http404("Order not found.")
+
+    allowed_transitions = {
+        Order.Status.PENDING: (Order.Status.CONFIRMED,),
+        Order.Status.CONFIRMED: (Order.Status.SHIPPED,),
+        Order.Status.SHIPPED: (Order.Status.DELIVERED,),
+    }
+    if new_status not in allowed_transitions.get(order.order_status, ()):
+        raise ValidationError(
+            {"order_status": "This order status transition is not allowed."}
+        )
+
+    previous_status = order.order_status
+    order.order_status = new_status
+    order.save(update_fields=("order_status", "updated_at"))
+
+    OrderAuditLog.objects.create(
+        order=order,
+        change_type=OrderAuditLog.ChangeType.ORDER_STATUS,
+        previous_value=previous_status,
+        new_value=new_status,
+        actor=admin,
+        actor_type=OrderAuditLog.ActorType.ADMIN,
+        reason="ADMIN_STATUS_UPDATE",
+    )
+    return order
+
+
 def _require_authenticated_user(user):
     if not getattr(user, "is_authenticated", False):
         raise PermissionDenied(

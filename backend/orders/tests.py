@@ -37,6 +37,7 @@ from .services import (
     _create_checkout_fingerprint,
     cancel_order,
     create_order_from_cart,
+    update_order_status,
 )
 
 
@@ -443,6 +444,14 @@ class CheckoutServiceTests(TestCase):
             order.order_status = status
             order.save(update_fields=("order_status",))
         return order
+
+    def grant_order_change_permission(self, user):
+        permission = Permission.objects.get(
+            codename="change_order",
+            content_type__app_label="orders",
+        )
+        user.user_permissions.add(permission)
+        return get_user_model().objects.get(pk=user.pk)
 
     def test_checkout_creates_pending_cod_order(self):
         self.add_to_cart()
@@ -957,6 +966,168 @@ class CheckoutServiceTests(TestCase):
             OrderAuditLog.objects.filter(order=order).exists()
         )
 
+    def test_admin_can_make_each_allowed_order_status_transition(self):
+        order = self.create_order_for_cancellation()
+        admin = self.grant_order_change_permission(self.stock_admin)
+        transitions = (
+            (Order.Status.PENDING, Order.Status.CONFIRMED),
+            (Order.Status.CONFIRMED, Order.Status.SHIPPED),
+            (Order.Status.SHIPPED, Order.Status.DELIVERED),
+        )
+        self.apples.refresh_from_db()
+        stock_before_updates = self.apples.stock_quantity
+        inventory_entries_before_updates = InventoryTransaction.objects.filter(
+            order=order,
+        ).count()
+
+        for previous_status, new_status in transitions:
+            order = update_order_status(
+                order_id=order.pk,
+                admin=admin,
+                new_status=new_status,
+            )
+            self.assertEqual(order.order_status, new_status)
+
+        audit_logs = OrderAuditLog.objects.filter(order=order).order_by("pk")
+        self.assertEqual(audit_logs.count(), len(transitions))
+        for audit_log, (previous_status, new_status) in zip(
+            audit_logs,
+            transitions,
+        ):
+            self.assertEqual(
+                audit_log.change_type,
+                OrderAuditLog.ChangeType.ORDER_STATUS,
+            )
+            self.assertEqual(audit_log.previous_value, previous_status)
+            self.assertEqual(audit_log.new_value, new_status)
+            self.assertEqual(audit_log.actor, admin)
+            self.assertEqual(
+                audit_log.actor_type,
+                OrderAuditLog.ActorType.ADMIN,
+            )
+            self.assertEqual(audit_log.reason, "ADMIN_STATUS_UPDATE")
+
+        self.apples.refresh_from_db()
+        self.assertEqual(self.apples.stock_quantity, stock_before_updates)
+        self.assertEqual(
+            InventoryTransaction.objects.filter(order=order).count(),
+            inventory_entries_before_updates,
+        )
+
+    def test_admin_cannot_make_invalid_order_status_transitions(self):
+        admin = self.grant_order_change_permission(self.stock_admin)
+        invalid_transitions = (
+            (Order.Status.PENDING, Order.Status.SHIPPED),
+            (Order.Status.PENDING, Order.Status.CANCELLED),
+            (Order.Status.CONFIRMED, Order.Status.DELIVERED),
+            (Order.Status.SHIPPED, Order.Status.CONFIRMED),
+            (Order.Status.DELIVERED, Order.Status.CONFIRMED),
+            (Order.Status.CANCELLED, Order.Status.CONFIRMED),
+        )
+
+        for current_status, new_status in invalid_transitions:
+            with self.subTest(
+                current_status=current_status,
+                new_status=new_status,
+            ):
+                order = self.create_order_for_cancellation(
+                    status=current_status,
+                )
+                with self.assertRaises(ValidationError):
+                    update_order_status(
+                        order_id=order.pk,
+                        admin=admin,
+                        new_status=new_status,
+                    )
+
+                order.refresh_from_db()
+                self.assertEqual(order.order_status, current_status)
+                self.assertFalse(
+                    OrderAuditLog.objects.filter(order=order).exists()
+                )
+
+    def test_order_status_update_requires_authenticated_staff_permission(self):
+        order = self.create_order_for_cancellation()
+        nonstaff_with_permission = self.grant_order_change_permission(
+            self.customer,
+        )
+        unauthorized_admin = self.stock_admin
+        unauthenticated_user = SimpleNamespace(
+            is_authenticated=False,
+            is_staff=False,
+        )
+        unauthorized_users = (
+            unauthenticated_user,
+            nonstaff_with_permission,
+            unauthorized_admin,
+        )
+
+        for admin in unauthorized_users:
+            with self.subTest(admin=admin):
+                with self.assertRaises(PermissionDenied):
+                    update_order_status(
+                        order_id=order.pk,
+                        admin=admin,
+                        new_status=Order.Status.CONFIRMED,
+                    )
+
+        order.refresh_from_db()
+        self.assertEqual(order.order_status, Order.Status.PENDING)
+        self.assertFalse(
+            OrderAuditLog.objects.filter(order=order).exists()
+        )
+
+    def test_order_status_update_returns_not_found_for_missing_order(self):
+        admin = self.grant_order_change_permission(self.stock_admin)
+        largest_order_id = (
+            Order.objects.order_by("-pk")
+            .values_list("pk", flat=True)
+            .first()
+            or 0
+        )
+
+        with self.assertRaises(Http404):
+            update_order_status(
+                order_id=largest_order_id + 1,
+                admin=admin,
+                new_status=Order.Status.CONFIRMED,
+            )
+
+    def test_audit_log_failure_rolls_back_order_status_update(self):
+        order = self.create_order_for_cancellation()
+        admin = self.grant_order_change_permission(self.stock_admin)
+        self.apples.refresh_from_db()
+        stock_before_update = self.apples.stock_quantity
+        inventory_entries_before_update = InventoryTransaction.objects.filter(
+            order=order,
+        ).count()
+
+        with patch(
+            "orders.models.OrderAuditLog.objects.create",
+            side_effect=RuntimeError("Audit log creation failed"),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Audit log creation failed",
+            ):
+                update_order_status(
+                    order_id=order.pk,
+                    admin=admin,
+                    new_status=Order.Status.CONFIRMED,
+                )
+
+        order.refresh_from_db()
+        self.apples.refresh_from_db()
+        self.assertEqual(order.order_status, Order.Status.PENDING)
+        self.assertFalse(
+            OrderAuditLog.objects.filter(order=order).exists()
+        )
+        self.assertEqual(self.apples.stock_quantity, stock_before_update)
+        self.assertEqual(
+            InventoryTransaction.objects.filter(order=order).count(),
+            inventory_entries_before_update,
+        )
+
     def checkout_with_items(self, *, idempotency_key):
         self.add_to_cart(quantity=2)
         return self.checkout(idempotency_key=idempotency_key)
@@ -1131,12 +1302,47 @@ class CheckoutAPITests(TestCase):
             kwargs={"pk": order_id},
         )
 
+    def admin_order_status_url(self, order_id):
+        return reverse(
+            "orders_checkout:admin-order-status-update",
+            kwargs={"pk": order_id},
+        )
+
     def grant_order_view_permission(self, user):
         permission = Permission.objects.get(
             codename="view_order",
             content_type__app_label="orders",
         )
         user.user_permissions.add(permission)
+
+    def grant_order_change_permission(self, user):
+        permission = Permission.objects.get(
+            codename="change_order",
+            content_type__app_label="orders",
+        )
+        user.user_permissions.add(permission)
+
+    def patch_admin_order_status(
+        self,
+        order_id,
+        payload,
+        *,
+        client=None,
+        send_csrf_token=True,
+    ):
+        client = client or self.client
+        headers = {}
+        if send_csrf_token:
+            csrf_cookie = client.cookies.get("csrftoken")
+            if csrf_cookie is not None:
+                headers["HTTP_X_CSRFTOKEN"] = csrf_cookie.value
+
+        return client.patch(
+            self.admin_order_status_url(order_id),
+            payload,
+            format="json",
+            **headers,
+        )
 
     def order_detail_url(self, order_id):
         return reverse(
@@ -2027,6 +2233,186 @@ class CheckoutAPITests(TestCase):
         self.assertEqual(response.data["delivery_postal_code"], "560001")
         self.assertEqual(response.data["delivery_country"], "India")
         self.assertEqual(response.data["delivery_landmark"], "")
+
+    def test_admin_order_status_update_requires_authentication(self):
+        response = APIClient().patch(
+            self.admin_order_status_url(1),
+            {"order_status": Order.Status.CONFIRMED},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_nonstaff_user_cannot_update_admin_order_status(self):
+        order = self.create_order_for_customer()
+        self.grant_order_change_permission(self.customer)
+        client = self.authenticated_client(self.customer)
+
+        response = self.patch_admin_order_status(
+            order.pk,
+            {"order_status": Order.Status.CONFIRMED},
+            client=client,
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_staff_without_order_change_permission_cannot_update_status(self):
+        order = self.create_order_for_customer()
+        client = self.authenticated_client(self.stock_admin)
+
+        response = self.patch_admin_order_status(
+            order.pk,
+            {"order_status": Order.Status.CONFIRMED},
+            client=client,
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_admin_order_status_update_requires_csrf_token(self):
+        order = self.create_order_for_customer()
+        self.grant_order_change_permission(self.stock_admin)
+        client = self.authenticated_client(
+            self.stock_admin,
+            enforce_csrf_checks=True,
+        )
+
+        response = self.patch_admin_order_status(
+            order.pk,
+            {"order_status": Order.Status.CONFIRMED},
+            client=client,
+            send_csrf_token=False,
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_staff_with_permission_can_update_valid_statuses(self):
+        order = self.create_order_for_customer(quantity=2)
+        self.grant_order_change_permission(self.stock_admin)
+        client = self.authenticated_client(self.stock_admin)
+        transitions = (
+            Order.Status.CONFIRMED,
+            Order.Status.SHIPPED,
+            Order.Status.DELIVERED,
+        )
+        self.apples.refresh_from_db()
+        stock_before_updates = self.apples.stock_quantity
+        inventory_entries_before_updates = InventoryTransaction.objects.filter(
+            order=order,
+        ).count()
+
+        for expected_status in transitions:
+            response = self.patch_admin_order_status(
+                order.pk,
+                {"order_status": expected_status},
+                client=client,
+            )
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual(response.data["id"], order.pk)
+            self.assertEqual(response.data["order_status"], expected_status)
+            self.assertEqual(
+                response.data["customer_email"],
+                self.customer.email,
+            )
+            self.assertEqual(len(response.data["items"]), 1)
+
+        order.refresh_from_db()
+        self.assertEqual(order.order_status, Order.Status.DELIVERED)
+        audit_logs = OrderAuditLog.objects.filter(order=order).order_by("pk")
+        self.assertEqual(audit_logs.count(), 3)
+        expected_audit_values = (
+            (Order.Status.PENDING, Order.Status.CONFIRMED),
+            (Order.Status.CONFIRMED, Order.Status.SHIPPED),
+            (Order.Status.SHIPPED, Order.Status.DELIVERED),
+        )
+        for audit_log, (previous_status, new_status) in zip(
+            audit_logs,
+            expected_audit_values,
+        ):
+            self.assertEqual(
+                audit_log.change_type,
+                OrderAuditLog.ChangeType.ORDER_STATUS,
+            )
+            self.assertEqual(audit_log.previous_value, previous_status)
+            self.assertEqual(audit_log.new_value, new_status)
+            self.assertEqual(audit_log.actor, self.stock_admin)
+            self.assertEqual(
+                audit_log.actor_type,
+                OrderAuditLog.ActorType.ADMIN,
+            )
+            self.assertEqual(audit_log.reason, "ADMIN_STATUS_UPDATE")
+
+        self.apples.refresh_from_db()
+        self.assertEqual(self.apples.stock_quantity, stock_before_updates)
+        self.assertEqual(
+            InventoryTransaction.objects.filter(order=order).count(),
+            inventory_entries_before_updates,
+        )
+
+    def test_admin_order_status_update_rejects_invalid_transition(self):
+        order = self.create_order_for_customer()
+        self.grant_order_change_permission(self.stock_admin)
+        client = self.authenticated_client(self.stock_admin)
+
+        response = self.patch_admin_order_status(
+            order.pk,
+            {"order_status": Order.Status.SHIPPED},
+            client=client,
+        )
+
+        self.assertEqual(response.status_code, 400)
+        order.refresh_from_db()
+        self.assertEqual(order.order_status, Order.Status.PENDING)
+        self.assertFalse(
+            OrderAuditLog.objects.filter(order=order).exists()
+        )
+
+    def test_admin_order_status_update_rejects_invalid_request_fields(self):
+        order = self.create_order_for_customer()
+        self.grant_order_change_permission(self.stock_admin)
+        client = self.authenticated_client(self.stock_admin)
+        invalid_payloads = (
+            {},
+            {
+                "order_status": Order.Status.CONFIRMED,
+                "unexpected": "value",
+            },
+            {"order_status": "UNKNOWN"},
+        )
+
+        for payload in invalid_payloads:
+            with self.subTest(payload=payload):
+                response = self.patch_admin_order_status(
+                    order.pk,
+                    payload,
+                    client=client,
+                )
+                self.assertEqual(response.status_code, 400)
+
+        order.refresh_from_db()
+        self.assertEqual(order.order_status, Order.Status.PENDING)
+        self.assertFalse(
+            OrderAuditLog.objects.filter(order=order).exists()
+        )
+
+    def test_admin_order_status_update_returns_not_found_for_missing_order(
+        self,
+    ):
+        self.grant_order_change_permission(self.stock_admin)
+        client = self.authenticated_client(self.stock_admin)
+        largest_order_id = (
+            Order.objects.order_by("-pk")
+            .values_list("pk", flat=True)
+            .first()
+            or 0
+        )
+
+        response = self.patch_admin_order_status(
+            largest_order_id + 1,
+            {"order_status": Order.Status.CONFIRMED},
+            client=client,
+        )
+
+        self.assertEqual(response.status_code, 404)
 
 
 class DeliveryAddressAPITests(TestCase):

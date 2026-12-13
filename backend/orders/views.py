@@ -18,6 +18,7 @@ from .serializers import (
     DeliveryAddressSerializer,
     OrderDetailSerializer,
     OrderHistorySerializer,
+    OrderStatusUpdateSerializer,
 )
 
 
@@ -41,6 +42,14 @@ class IsStaffWithOrderViewPermission(IsAdminUser):
         return (
             super().has_permission(request, view)
             and request.user.has_perm("orders.view_order")
+        )
+
+
+class IsStaffWithOrderChangePermission(IsAdminUser):
+    def has_permission(self, request, view):
+        return (
+            super().has_permission(request, view)
+            and request.user.has_perm("orders.change_order")
         )
 
 
@@ -109,6 +118,31 @@ class AdminOrderDetailAPIView(AuthenticatedDeliveryAddressAPIView):
         )
         serializer = AdminOrderDetailSerializer(order)
         return Response(serializer.data)
+
+
+class AdminOrderStatusUpdateAPIView(AuthenticatedDeliveryAddressAPIView):
+    permission_classes = (
+        IsAuthenticated,
+        IsStaffWithOrderChangePermission,
+    )
+
+    def patch(self, request, pk):
+        serializer = OrderStatusUpdateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            order = services.update_order_status(
+                order_id=pk,
+                admin=request.user,
+                new_status=serializer.validated_data["order_status"],
+            )
+        except DjangoValidationError as exc:
+            _raise_api_validation_error(exc)
+
+        return Response(
+            AdminOrderDetailSerializer(order).data,
+            status=status.HTTP_200_OK,
+        )
 
 
 class OrderDetailAPIView(AuthenticatedDeliveryAddressAPIView):
