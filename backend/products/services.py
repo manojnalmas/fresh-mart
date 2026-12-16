@@ -422,6 +422,36 @@ def deduct_stock_for_order(*, order_id, customer):
     products_by_id = _lock_order_products(items, require_active=True)
     for item in items:
         product = products_by_id[item.product_id]
+        product_measurement_snapshot = (
+            product.measurement_type,
+            product.base_unit,
+            product.package_size_quantity,
+            product.package_size_unit,
+        )
+        item_measurement_snapshot = (
+            item.measurement_type,
+            item.base_unit,
+            item.package_size_quantity,
+            item.package_size_unit,
+        )
+        if product.measurement_type is not None and not product.stock_unit_verified:
+            raise ValidationError(
+                {
+                    "product": (
+                        "Stock units must be verified before deducting stock "
+                        "for this measured order."
+                    )
+                }
+            )
+        if item_measurement_snapshot != product_measurement_snapshot:
+            raise ValidationError(
+                {
+                    "product": (
+                        "The order item's measurement snapshot does not match "
+                        "the current product configuration."
+                    )
+                }
+            )
         if product.stock_quantity < item.quantity:
             raise ValidationError(
                 {

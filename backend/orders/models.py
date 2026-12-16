@@ -5,6 +5,7 @@ from django.core.exceptions import ValidationError
 from django.core.validators import MinLengthValidator, MinValueValidator, RegexValidator
 from django.db import models
 from django.db.models import Case, F, Q, Value, When
+from django.db.models.functions import Round
 from django.utils.translation import gettext_lazy as _
 
 from products.models import (
@@ -12,6 +13,10 @@ from products.models import (
     MySQLASCIICharField,
     MySQLASCIICharFieldFixed,
     Product,
+    ProductBaseUnit,
+    ProductCurrency,
+    ProductMeasurementType,
+    ProductPackageSizeUnit,
     mysql_binary_equal,
     mysql_binary_in,
     octet_length_gt_zero,
@@ -96,6 +101,12 @@ class Order(models.Model):
     delivery_postal_code = models.CharField(max_length=20)
     delivery_country = models.CharField(max_length=100)
     delivery_landmark = models.CharField(max_length=255, blank=True)
+    currency = models.CharField(
+        max_length=3,
+        choices=ProductCurrency.choices,
+        blank=True,
+        null=True,
+    )
     subtotal = models.DecimalField(
         max_digits=10,
         decimal_places=2,
@@ -203,6 +214,11 @@ class Order(models.Model):
                 name="orders_total_matches",
             ),
             models.CheckConstraint(
+                condition=Q(currency__isnull=True)
+                | mysql_binary_in("currency", (ProductCurrency.INR,)),
+                name="orders_currency_valid",
+            ),
+            models.CheckConstraint(
                 condition=(
                     mysql_binary_in("payment_method", ("COD",))
                     & mysql_binary_in(
@@ -248,9 +264,9 @@ class OrderItem(models.Model):
     product_name = models.CharField(max_length=255, editable=False)
     product_sku = models.CharField(max_length=64, editable=False)
     unit_price = models.DecimalField(
-        max_digits=10,
-        decimal_places=2,
-        validators=[MinValueValidator(Decimal("0.01"))],
+        max_digits=12,
+        decimal_places=4,
+        validators=[MinValueValidator(Decimal("0.0001"))],
         editable=False,
     )
     quantity = models.PositiveIntegerField(
@@ -261,6 +277,29 @@ class OrderItem(models.Model):
         decimal_places=2,
         validators=[MinValueValidator(Decimal("0.00"))],
         editable=False,
+    )
+    measurement_type = models.CharField(
+        max_length=8,
+        choices=ProductMeasurementType.choices,
+        blank=True,
+        null=True,
+    )
+    base_unit = models.CharField(
+        max_length=4,
+        choices=ProductBaseUnit.choices,
+        blank=True,
+        null=True,
+    )
+    package_size_quantity = models.PositiveIntegerField(
+        blank=True,
+        null=True,
+        validators=[MinValueValidator(1)],
+    )
+    package_size_unit = models.CharField(
+        max_length=4,
+        choices=ProductPackageSizeUnit.choices,
+        blank=True,
+        null=True,
     )
 
     class Meta:
@@ -284,8 +323,96 @@ class OrderItem(models.Model):
                 name="orders_item_price_gt_zero",
             ),
             models.CheckConstraint(
-                condition=Q(line_total=F("unit_price") * F("quantity")),
+                condition=(
+                    Q(
+                        measurement_type__isnull=False,
+                        line_total=Round(
+                            F("unit_price") * F("quantity"),
+                            precision=2,
+                        ),
+                    )
+                    | Q(
+                        measurement_type__isnull=True,
+                        line_total=F("unit_price") * F("quantity"),
+                    )
+                ),
                 name="orders_item_total_matches",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(
+                        measurement_type__isnull=True,
+                        base_unit__isnull=True,
+                        package_size_quantity__isnull=True,
+                        package_size_unit__isnull=True,
+                    )
+                    | (
+                        Q(
+                            measurement_type__isnull=False,
+                            base_unit__isnull=False,
+                        )
+                        & (
+                            (
+                                mysql_binary_in(
+                                    "measurement_type",
+                                    (ProductMeasurementType.WEIGHT,),
+                                )
+                                & mysql_binary_in(
+                                    "base_unit",
+                                    (ProductBaseUnit.GRAM,),
+                                )
+                                & Q(
+                                    package_size_quantity__isnull=True,
+                                    package_size_unit__isnull=True,
+                                )
+                            )
+                            | (
+                                mysql_binary_in(
+                                    "measurement_type",
+                                    (ProductMeasurementType.VOLUME,),
+                                )
+                                & mysql_binary_in(
+                                    "base_unit",
+                                    (ProductBaseUnit.MILLILITRE,),
+                                )
+                                & Q(
+                                    package_size_quantity__isnull=True,
+                                    package_size_unit__isnull=True,
+                                )
+                            )
+                            | (
+                                mysql_binary_in(
+                                    "measurement_type",
+                                    (ProductMeasurementType.COUNT,),
+                                )
+                                & mysql_binary_in(
+                                    "base_unit",
+                                    (ProductBaseUnit.PIECE,),
+                                )
+                                & Q(
+                                    package_size_quantity__isnull=True,
+                                    package_size_unit__isnull=True,
+                                )
+                            )
+                            | (
+                                mysql_binary_in(
+                                    "measurement_type",
+                                    (ProductMeasurementType.PACKAGE,),
+                                )
+                                & mysql_binary_in(
+                                    "base_unit",
+                                    (ProductBaseUnit.PACK,),
+                                )
+                                & Q(package_size_quantity__gt=0)
+                                & mysql_binary_in(
+                                    "package_size_unit",
+                                    ProductPackageSizeUnit.values,
+                                )
+                            )
+                        )
+                    )
+                ),
+                name="orders_item_measurement_valid",
             ),
         ]
 

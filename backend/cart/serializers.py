@@ -1,9 +1,46 @@
 from collections.abc import Mapping
 from decimal import Decimal
 
+from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
 
 from .models import Cart, CartItem
+from .services import (
+    _validate_configured_quantity,
+    calculate_cart_line_total as calculate_cart_item_line_total,
+    get_cart_item_measurement_configuration,
+    get_cart_item_unit_price as calculate_cart_item_unit_price,
+)
+
+
+def _raise_cart_api_validation_error(error):
+    detail = (
+        error.message_dict
+        if hasattr(error, "message_dict")
+        else error.messages
+    )
+    raise serializers.ValidationError(detail) from error
+
+
+def _get_cart_api_measurement_configuration(item):
+    try:
+        return get_cart_item_measurement_configuration(item)
+    except DjangoValidationError as error:
+        _raise_cart_api_validation_error(error)
+
+
+def _get_cart_api_unit_price(item):
+    try:
+        return calculate_cart_item_unit_price(item)
+    except DjangoValidationError as error:
+        _raise_cart_api_validation_error(error)
+
+
+def _get_cart_api_line_total(item):
+    try:
+        return calculate_cart_item_line_total(item)
+    except DjangoValidationError as error:
+        _raise_cart_api_validation_error(error)
 
 
 class StrictSerializer(serializers.Serializer):
@@ -39,17 +76,24 @@ class CartItemSerializer(serializers.ModelSerializer):
         source="product.name",
         read_only=True,
     )
-    unit_price = serializers.DecimalField(
-        source="product.price",
-        max_digits=10,
-        decimal_places=2,
+    measurement_type = serializers.CharField(
         read_only=True,
+        allow_null=True,
     )
+    base_unit = serializers.CharField(
+        read_only=True,
+        allow_null=True,
+    )
+    currency = serializers.CharField(
+        source="product.currency",
+        read_only=True,
+        allow_null=True,
+    )
+    package_size_quantity = serializers.SerializerMethodField()
+    package_size_unit = serializers.SerializerMethodField()
+    unit_price = serializers.SerializerMethodField()
     line_total = serializers.SerializerMethodField()
-    available_stock = serializers.IntegerField(
-        source="product.stock_quantity",
-        read_only=True,
-    )
+    available_stock = serializers.SerializerMethodField()
     is_available = serializers.SerializerMethodField()
 
     class Meta:
@@ -58,6 +102,11 @@ class CartItemSerializer(serializers.ModelSerializer):
             "id",
             "product_id",
             "product_name",
+            "measurement_type",
+            "base_unit",
+            "currency",
+            "package_size_quantity",
+            "package_size_unit",
             "unit_price",
             "quantity",
             "line_total",
@@ -66,15 +115,53 @@ class CartItemSerializer(serializers.ModelSerializer):
         )
         read_only_fields = fields
 
+    def get_unit_price(self, item):
+        return format(_get_cart_api_unit_price(item), "f")
+
     def get_line_total(self, item):
-        return format(item.product.price * item.quantity, ".2f")
+        return format(
+            _get_cart_api_line_total(item),
+            ".2f",
+        )
+
+    def get_package_size_quantity(self, item):
+        configuration = _get_cart_api_measurement_configuration(item)
+        if (
+            configuration is None
+            or configuration["measurement_type"] != "PACKAGE"
+        ):
+            return None
+        return configuration["package_size_quantity"]
+
+    def get_package_size_unit(self, item):
+        configuration = _get_cart_api_measurement_configuration(item)
+        if (
+            configuration is None
+            or configuration["measurement_type"] != "PACKAGE"
+        ):
+            return None
+        return configuration["package_size_unit"]
+
+    def get_available_stock(self, item):
+        configuration = _get_cart_api_measurement_configuration(item)
+        if configuration is not None and not item.product.stock_unit_verified:
+            return None
+        return item.product.stock_quantity
 
     def get_is_available(self, item):
-        return (
-            item.product.is_active
-            and item.product.category.is_active
-            and item.product.stock_quantity >= item.quantity
-        )
+        product = item.product
+        if not product.is_active or not product.category.is_active:
+            return False
+
+        configuration = _get_cart_api_measurement_configuration(item)
+        if configuration is not None and not product.stock_unit_verified:
+            return False
+        if configuration is not None:
+            try:
+                _validate_configured_quantity(item.quantity, configuration)
+            except DjangoValidationError:
+                return False
+        return product.stock_quantity >= item.quantity
 
 
 class CartSerializer(serializers.ModelSerializer):
@@ -88,7 +175,10 @@ class CartSerializer(serializers.ModelSerializer):
 
     def get_subtotal(self, cart):
         subtotal = sum(
-            (item.product.price * item.quantity for item in cart.items.all()),
+            (
+                _get_cart_api_line_total(item)
+                for item in cart.items.all()
+            ),
             Decimal("0.00"),
         )
         return format(subtotal, ".2f")

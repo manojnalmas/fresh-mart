@@ -930,6 +930,175 @@ class OrderInventoryServiceTests(TestCase):
         self.assertEqual(movement.source, InventorySource.ORDER_CHECKOUT)
         self.assertEqual(self.order_movements(order).count(), 1)
 
+    def test_unverified_measured_product_rejects_missing_snapshot(self):
+        product = self.create_product(
+            slug="order-inventory-unverified-measured",
+            sku="ORDER-INVENTORY-UNVERIFIED",
+            stock=1000,
+        )
+        product.measurement_type = "WEIGHT"
+        product.base_unit = "g"
+        product.price_per_base_unit = Decimal("0.1800")
+        product.minimum_quantity = 250
+        product.quantity_step = 250
+        product.currency = "INR"
+        product.stock_unit_verified = False
+        product.save()
+
+        order = self.create_order([(product, 250)])
+        original_ledger_count = self.product_ledger_count(product)
+
+        with self.assertRaises(ValidationError):
+            deduct_stock_for_order(
+                order_id=order.pk,
+                customer=self.customer,
+            )
+
+        product.refresh_from_db()
+        self.assertEqual(product.stock_quantity, 1000)
+        self.assertEqual(
+            self.product_ledger_count(product),
+            original_ledger_count,
+        )
+        self.assertEqual(self.order_movements(order).count(), 0)
+
+    def test_verified_measured_product_rejects_missing_snapshot(self):
+        product = self.create_product(
+            slug="order-inventory-verified-missing-snapshot",
+            sku="ORDER-INVENTORY-VERIFIED-MISSING",
+            stock=1000,
+        )
+        product.measurement_type = "WEIGHT"
+        product.base_unit = "g"
+        product.price_per_base_unit = Decimal("0.1800")
+        product.minimum_quantity = 250
+        product.quantity_step = 250
+        product.currency = "INR"
+        product.stock_unit_verified = True
+        product.save()
+
+        order = self.create_order([(product, 250)])
+        original_ledger_count = self.product_ledger_count(product)
+
+        with self.assertRaises(ValidationError):
+            deduct_stock_for_order(
+                order_id=order.pk,
+                customer=self.customer,
+            )
+
+        product.refresh_from_db()
+        self.assertEqual(product.stock_quantity, 1000)
+        self.assertEqual(
+            self.product_ledger_count(product),
+            original_ledger_count,
+        )
+        self.assertEqual(self.order_movements(order).count(), 0)
+
+    def test_measured_order_rejects_snapshot_mismatching_product(self):
+        product = self.create_product(
+            slug="order-inventory-mismatched-snapshot",
+            sku="ORDER-INVENTORY-MISMATCHED",
+            stock=1000,
+        )
+        product.measurement_type = "WEIGHT"
+        product.base_unit = "g"
+        product.price_per_base_unit = Decimal("0.1800")
+        product.minimum_quantity = 250
+        product.quantity_step = 250
+        product.currency = "INR"
+        product.stock_unit_verified = True
+        product.save()
+
+        order = self.create_order([(product, 250)])
+        item = OrderItem.objects.get(order=order)
+        item.measurement_type = "WEIGHT"
+        item.base_unit = "g"
+        item.save(update_fields=("measurement_type", "base_unit"))
+
+        product.measurement_type = "VOLUME"
+        product.base_unit = "ml"
+        product.save(update_fields=("measurement_type", "base_unit"))
+        original_ledger_count = self.product_ledger_count(product)
+
+        with self.assertRaises(ValidationError):
+            deduct_stock_for_order(
+                order_id=order.pk,
+                customer=self.customer,
+            )
+
+        product.refresh_from_db()
+        self.assertEqual(product.stock_quantity, 1000)
+        self.assertEqual(
+            self.product_ledger_count(product),
+            original_ledger_count,
+        )
+        self.assertEqual(self.order_movements(order).count(), 0)
+
+    def test_measured_order_deducts_verified_base_units_with_ledger(self):
+        product = self.create_product(
+            slug="order-inventory-verified-measured",
+            sku="ORDER-INVENTORY-VERIFIED",
+            stock=1000,
+        )
+        product.measurement_type = "WEIGHT"
+        product.base_unit = "g"
+        product.price_per_base_unit = Decimal("0.1800")
+        product.minimum_quantity = 250
+        product.quantity_step = 250
+        product.currency = "INR"
+        product.stock_unit_verified = True
+        product.save()
+
+        order = self.create_order([(product, 250)])
+        item = OrderItem.objects.get(order=order)
+        item.measurement_type = "WEIGHT"
+        item.base_unit = "g"
+        item.save(update_fields=("measurement_type", "base_unit"))
+
+        movements = deduct_stock_for_order(
+            order_id=order.pk,
+            customer=self.customer,
+        )
+
+        product.refresh_from_db()
+        self.assertEqual(product.stock_quantity, 750)
+        self.assertEqual(len(movements), 1)
+        movement = self.order_movements(
+            order,
+            InventoryTransactionType.ORDER_DEDUCTED,
+        ).get()
+        self.assertEqual(movement.quantity, 250)
+        self.assertEqual(movement.previous_stock, 1000)
+        self.assertEqual(movement.new_stock, 750)
+        self.assertEqual(movement.actor, self.customer)
+        self.assertEqual(movement.actor_type, InventoryActorType.CUSTOMER)
+        self.assertEqual(movement.source, InventorySource.ORDER_CHECKOUT)
+
+    def test_legacy_order_deducts_when_stock_is_unverified(self):
+        self.product.stock_unit_verified = False
+        self.product.save(update_fields=("stock_unit_verified",))
+
+        order = self.create_order([(self.product, 3)])
+        item = OrderItem.objects.get(order=order)
+        self.assertIsNone(item.measurement_type)
+        self.assertIsNone(item.base_unit)
+
+        movements = deduct_stock_for_order(
+            order_id=order.pk,
+            customer=self.customer,
+        )
+
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock_quantity, 7)
+        self.assertEqual(len(movements), 1)
+        movement = self.order_movements(
+            order,
+            InventoryTransactionType.ORDER_DEDUCTED,
+        ).get()
+        self.assertEqual(movement.quantity, 3)
+        self.assertEqual(movement.previous_stock, 10)
+        self.assertEqual(movement.new_stock, 7)
+
     def test_insufficient_stock_rejects_deduction_without_partial_changes(self):
         second_product = self.create_product(
             slug="order-inventory-second-product",

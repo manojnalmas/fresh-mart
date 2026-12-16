@@ -84,10 +84,183 @@ def _create_checkout_fingerprint(*, delivery_address_id, cart_items):
     return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
 
 
+def _create_checkout_fingerprint_v2(
+    *,
+    delivery_address_id,
+    cart_items,
+):
+    def validate_positive_integer(value, field_name):
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or value < 1
+        ):
+            raise ValidationError(
+                {field_name: "Must be a positive integer."}
+            )
+
+    validate_positive_integer(delivery_address_id, "delivery_address_id")
+
+    try:
+        cart_items = list(cart_items)
+    except TypeError as exc:
+        raise ValidationError(
+            {"cart_items": "Must be a list of checkout cart items."}
+        ) from exc
+
+    fingerprint_items = []
+    seen_product_ids = set()
+    for item in cart_items:
+        if not isinstance(item, Mapping):
+            raise ValidationError(
+                {"cart_items": "Each item must include checkout fields."}
+            )
+
+        product_id = item.get("product_id")
+        quantity = item.get("quantity")
+        measurement_type = item.get("measurement_type")
+        base_unit = item.get("base_unit")
+        package_size_quantity = item.get("package_size_quantity")
+        package_size_unit = item.get("package_size_unit")
+
+        validate_positive_integer(product_id, "product_id")
+        validate_positive_integer(quantity, "quantity")
+        if product_id in seen_product_ids:
+            raise ValidationError(
+                {"cart_items": "Product IDs must be unique."}
+            )
+        seen_product_ids.add(product_id)
+
+        snapshot_fields = (
+            "measurement_type",
+            "base_unit",
+            "package_size_quantity",
+            "package_size_unit",
+        )
+        if not all(field in item for field in snapshot_fields):
+            raise ValidationError(
+                {"cart_items": "Measurement snapshot fields are required."}
+            )
+        if measurement_type is None:
+            if any(
+                value is not None
+                for value in (
+                    base_unit,
+                    package_size_quantity,
+                    package_size_unit,
+                )
+            ):
+                raise ValidationError(
+                    {"measurement_type": "Legacy item snapshots must be null."}
+                )
+        else:
+            if measurement_type not in (
+                "WEIGHT",
+                "VOLUME",
+                "COUNT",
+                "PACKAGE",
+            ):
+                raise ValidationError(
+                    {"measurement_type": "The measurement type is invalid."}
+                )
+            expected_base_unit = {
+                "WEIGHT": "g",
+                "VOLUME": "ml",
+                "COUNT": "pc",
+                "PACKAGE": "pack",
+            }[measurement_type]
+            if base_unit != expected_base_unit:
+                raise ValidationError(
+                    {
+                        "base_unit": (
+                            "The base unit conflicts with the measurement type."
+                        )
+                    }
+                )
+
+            if measurement_type == "PACKAGE":
+                validate_positive_integer(
+                    package_size_quantity,
+                    "package_size_quantity",
+                )
+                if package_size_unit not in ("g", "ml", "pc"):
+                    raise ValidationError(
+                        {
+                            "package_size_unit": (
+                                "The package size unit is invalid."
+                            )
+                        }
+                    )
+            elif (
+                package_size_quantity is not None
+                or package_size_unit is not None
+            ):
+                raise ValidationError(
+                    {
+                        "package": (
+                            "Non-package items cannot have package details."
+                        )
+                    }
+                )
+
+        fingerprint_items.append(
+            {
+                "product_id": product_id,
+                "quantity": quantity,
+                "measurement_type": measurement_type,
+                "base_unit": base_unit,
+                "package_size_quantity": package_size_quantity,
+                "package_size_unit": package_size_unit,
+            }
+        )
+
+    fingerprint_items.sort(key=lambda item: item["product_id"])
+    payload = {
+        "delivery_address_id": delivery_address_id,
+        "currency": "INR",
+        "items": fingerprint_items,
+    }
+    canonical_json = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+
+
+def _checkout_fingerprint_item(*, product_id, quantity, configuration):
+    if configuration is None:
+        measurement_snapshot = {
+            "measurement_type": None,
+            "base_unit": None,
+            "package_size_quantity": None,
+            "package_size_unit": None,
+        }
+    else:
+        measurement_snapshot = {
+            "measurement_type": configuration["measurement_type"],
+            "base_unit": configuration["base_unit"],
+            "package_size_quantity": configuration["package_size_quantity"],
+            "package_size_unit": configuration["package_size_unit"],
+        }
+    return {
+        "product_id": product_id,
+        "quantity": quantity,
+        **measurement_snapshot,
+    }
+
+
 @transaction.atomic
 def create_order_from_cart(*, customer, delivery_address_id, idempotency_key):
     from cart.models import Cart, CartItem
     from cart.services import clear_cart
+    from cart.services import (
+        _validate_available_stock,
+        _validate_configured_quantity,
+        calculate_cart_line_total,
+        get_cart_item_measurement_configuration,
+        get_cart_item_unit_price,
+    )
     from orders.models import Order, OrderItem
     from products.models import Product
     from products.services import deduct_stock_for_order
@@ -112,7 +285,7 @@ def create_order_from_cart(*, customer, delivery_address_id, idempotency_key):
     )
     if existing_order is not None:
         delivery_address_id = _validate_address_id(delivery_address_id)
-        if existing_order.fingerprint_version != 1:
+        if existing_order.fingerprint_version not in (1, 2):
             raise ValidationError(
                 {"idempotency_key": "This fingerprint version is not supported."}
             )
@@ -145,17 +318,33 @@ def create_order_from_cart(*, customer, delivery_address_id, idempotency_key):
             else []
         )
         if current_cart_items:
-            current_fingerprint_items = [
-                {
-                    "product_id": item.product_id,
-                    "quantity": item.quantity,
-                }
-                for item in current_cart_items
-            ]
-            current_fingerprint = _create_checkout_fingerprint(
-                delivery_address_id=delivery_address_id,
-                cart_items=current_fingerprint_items,
-            )
+            if existing_order.fingerprint_version == 1:
+                current_fingerprint_items = [
+                    {
+                        "product_id": item.product_id,
+                        "quantity": item.quantity,
+                    }
+                    for item in current_cart_items
+                ]
+                current_fingerprint = _create_checkout_fingerprint(
+                    delivery_address_id=delivery_address_id,
+                    cart_items=current_fingerprint_items,
+                )
+            else:
+                current_fingerprint_items = []
+                for item in current_cart_items:
+                    configuration = get_cart_item_measurement_configuration(item)
+                    current_fingerprint_items.append(
+                        _checkout_fingerprint_item(
+                            product_id=item.product_id,
+                            quantity=item.quantity,
+                            configuration=configuration,
+                        )
+                    )
+                current_fingerprint = _create_checkout_fingerprint_v2(
+                    delivery_address_id=delivery_address_id,
+                    cart_items=current_fingerprint_items,
+                )
             if current_fingerprint != existing_order.request_fingerprint:
                 raise ValidationError(
                     {
@@ -219,36 +408,90 @@ def create_order_from_cart(*, customer, delivery_address_id, idempotency_key):
             {"product": "A cart item references a missing product."}
         )
 
+    configurations_by_item_id = {}
     for item in cart_items:
         product = products_by_id[item.product_id]
         if not product.is_active or not product.category.is_active:
             raise ValidationError(
                 {"product": f"Product {product.pk} is not available."}
             )
-        if product.stock_quantity < item.quantity:
-            raise ValidationError(
-                {"quantity": f"Insufficient stock for product {product.pk}."}
+        configuration = get_cart_item_measurement_configuration(item)
+        if configuration is not None:
+            _validate_configured_quantity(item.quantity, configuration)
+        _validate_available_stock(
+            product,
+            item.quantity,
+            configuration,
+        )
+        configurations_by_item_id[item.pk] = configuration
+
+    fingerprint_items = []
+    subtotal = Decimal("0.00")
+    order_items = []
+    has_measured_items = any(
+        configuration is not None
+        for configuration in configurations_by_item_id.values()
+    )
+    for item in cart_items:
+        product = products_by_id[item.product_id]
+        configuration = configurations_by_item_id[item.pk]
+        unit_price = get_cart_item_unit_price(item)
+        line_total = calculate_cart_line_total(item)
+        subtotal += line_total
+        fingerprint_items.append(
+            _checkout_fingerprint_item(
+                product_id=item.product_id,
+                quantity=item.quantity,
+                configuration=configuration,
             )
+        )
+        order_items.append(
+            {
+                "product": product,
+                "unit_price": unit_price,
+                "quantity": item.quantity,
+                "line_total": line_total,
+                "measurement_type": (
+                    configuration["measurement_type"]
+                    if configuration is not None
+                    else None
+                ),
+                "base_unit": (
+                    configuration["base_unit"]
+                    if configuration is not None
+                    else None
+                ),
+                "package_size_quantity": (
+                    configuration["package_size_quantity"]
+                    if configuration is not None
+                    else None
+                ),
+                "package_size_unit": (
+                    configuration["package_size_unit"]
+                    if configuration is not None
+                    else None
+                ),
+            }
+        )
 
-    fingerprint_items = [
-        {
-            "product_id": item.product_id,
-            "quantity": item.quantity,
-        }
-        for item in cart_items
-    ]
-    request_fingerprint = _create_checkout_fingerprint(
-        delivery_address_id=address.pk,
-        cart_items=fingerprint_items,
-    )
-
-    subtotal = sum(
-        (
-            products_by_id[item.product_id].price * item.quantity
-            for item in cart_items
-        ),
-        Decimal("0.00"),
-    )
+    if has_measured_items:
+        request_fingerprint = _create_checkout_fingerprint_v2(
+            delivery_address_id=address.pk,
+            cart_items=fingerprint_items,
+        )
+        fingerprint_version = 2
+    else:
+        request_fingerprint = _create_checkout_fingerprint(
+            delivery_address_id=address.pk,
+            cart_items=[
+                {
+                    "product_id": item.product_id,
+                    "quantity": item.quantity,
+                }
+                for item in cart_items
+            ],
+        )
+        fingerprint_version = 1
     shipping_amount = (
         Decimal("40.00")
         if subtotal < Decimal("499.00")
@@ -271,6 +514,7 @@ def create_order_from_cart(*, customer, delivery_address_id, idempotency_key):
         delivery_postal_code=address.postal_code,
         delivery_country=address.country,
         delivery_landmark=address.landmark,
+        currency="INR",
         subtotal=subtotal,
         shipping_amount=shipping_amount,
         tax_amount=tax_amount,
@@ -280,21 +524,24 @@ def create_order_from_cart(*, customer, delivery_address_id, idempotency_key):
         payment_status=Order.PaymentStatus.PENDING,
         order_status=Order.Status.PENDING,
         idempotency_key=encoded_idempotency_key,
-        fingerprint_version=1,
+        fingerprint_version=fingerprint_version,
         request_fingerprint=request_fingerprint,
     )
 
-    for item in cart_items:
-        product = products_by_id[item.product_id]
-        line_total = product.price * item.quantity
+    for order_item in order_items:
+        product = order_item["product"]
         OrderItem.objects.create(
             order=order,
             product=product,
             product_name=product.name,
             product_sku=product.sku,
-            unit_price=product.price,
-            quantity=item.quantity,
-            line_total=line_total,
+            unit_price=order_item["unit_price"],
+            quantity=order_item["quantity"],
+            line_total=order_item["line_total"],
+            measurement_type=order_item["measurement_type"],
+            base_unit=order_item["base_unit"],
+            package_size_quantity=order_item["package_size_quantity"],
+            package_size_unit=order_item["package_size_unit"],
         )
 
     deduct_stock_for_order(order_id=order.pk, customer=locked_customer)

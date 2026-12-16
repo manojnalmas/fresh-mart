@@ -6,6 +6,7 @@ from unittest.mock import patch
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import IntegrityError, transaction
 from django.http import Http404
 from django.test import SimpleTestCase, TestCase
 from django.urls import reverse
@@ -13,6 +14,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from cart.models import Cart, CartItem
+from cart.serializers import CartSerializer
 from cart.services import add_cart_item
 from products.models import (
     Category,
@@ -29,12 +31,17 @@ from products.services import (
 
 from .models import DeliveryAddress, Order, OrderAuditLog, OrderItem
 from .serializers import (
+    AdminOrderDetailSerializer,
+    AdminOrderListSerializer,
     CheckoutOrderItemSerializer,
     CheckoutOrderResponseSerializer,
     CheckoutRequestSerializer,
+    OrderDetailSerializer,
+    OrderHistorySerializer,
 )
 from .services import (
     _create_checkout_fingerprint,
+    _create_checkout_fingerprint_v2,
     cancel_order,
     create_order_from_cart,
     update_order_status,
@@ -50,6 +57,10 @@ class CheckoutSerializerTests(SimpleTestCase):
             "unit_price": Decimal("12.50"),
             "quantity": 2,
             "line_total": Decimal("25.00"),
+            "measurement_type": None,
+            "base_unit": None,
+            "package_size_quantity": None,
+            "package_size_unit": None,
         }
         data.update(overrides)
         return SimpleNamespace(**data)
@@ -61,12 +72,22 @@ class CheckoutSerializerTests(SimpleTestCase):
             "order_status": "PENDING",
             "payment_method": "COD",
             "payment_status": "PENDING",
+            "currency": None,
             "items": items if items is not None else [],
             "subtotal": Decimal("25.00"),
             "shipping_amount": Decimal("40.00"),
             "tax_amount": Decimal("0.00"),
             "discount_amount": Decimal("0.00"),
             "total_amount": Decimal("65.00"),
+            "delivery_recipient_name": "Fresh Mart Customer",
+            "delivery_phone_number": "9876543210",
+            "delivery_address_line1": "12 Market Road",
+            "delivery_address_line2": "",
+            "delivery_city": "Bengaluru",
+            "delivery_state": "Karnataka",
+            "delivery_postal_code": "560001",
+            "delivery_country": "India",
+            "delivery_landmark": "",
         }
         data.update(overrides)
         return SimpleNamespace(**data)
@@ -121,8 +142,76 @@ class CheckoutSerializerTests(SimpleTestCase):
                 "unit_price",
                 "quantity",
                 "line_total",
+                "measurement_type",
+                "base_unit",
+                "package_size_quantity",
+                "package_size_unit",
             ),
         )
+
+    def test_measured_item_serializer_preserves_unit_price_and_snapshots(self):
+        item = self.item_instance(
+            unit_price=Decimal("0.1800"),
+            measurement_type="WEIGHT",
+            base_unit="g",
+        )
+
+        data = CheckoutOrderItemSerializer(item).data
+
+        self.assertEqual(data["unit_price"], "0.1800")
+        self.assertEqual(data["measurement_type"], "WEIGHT")
+        self.assertEqual(data["base_unit"], "g")
+        self.assertIsNone(data["package_size_quantity"])
+        self.assertIsNone(data["package_size_unit"])
+
+    def test_legacy_item_serializer_preserves_two_decimal_unit_price(self):
+        data = CheckoutOrderItemSerializer(self.item_instance()).data
+
+        self.assertEqual(data["unit_price"], "12.50")
+
+    def test_legacy_item_and_order_currency_serialize_as_null(self):
+        order = self.order_instance(items=[self.item_instance()])
+
+        data = CheckoutOrderResponseSerializer(order).data
+
+        self.assertIsNone(data["currency"])
+        self.assertIsNone(data["items"][0]["measurement_type"])
+        self.assertIsNone(data["items"][0]["base_unit"])
+        self.assertIsNone(data["items"][0]["package_size_quantity"])
+        self.assertIsNone(data["items"][0]["package_size_unit"])
+
+    def test_inr_currency_and_measured_snapshots_serialize_across_order_serializers(self):
+        item = self.item_instance(
+            unit_price=Decimal("0.1800"),
+            measurement_type="WEIGHT",
+            base_unit="g",
+        )
+        order = self.order_instance(
+            items=[item],
+            currency="INR",
+            customer=SimpleNamespace(email="customer@example.com"),
+        )
+
+        history_data = OrderHistorySerializer(order).data
+        detail_data = OrderDetailSerializer(order).data
+        admin_list_data = AdminOrderListSerializer(order).data
+        admin_detail_data = AdminOrderDetailSerializer(order).data
+
+        for data in (
+            history_data,
+            detail_data,
+            admin_list_data,
+            admin_detail_data,
+        ):
+            self.assertEqual(data["currency"], "INR")
+
+        self.assertEqual(detail_data["items"][0]["unit_price"], "0.1800")
+        self.assertEqual(detail_data["items"][0]["measurement_type"], "WEIGHT")
+        self.assertEqual(detail_data["items"][0]["base_unit"], "g")
+        self.assertIsNone(detail_data["items"][0]["package_size_quantity"])
+        self.assertIsNone(detail_data["items"][0]["package_size_unit"])
+        self.assertEqual(admin_detail_data["items"][0]["unit_price"], "0.1800")
+        self.assertEqual(admin_detail_data["items"][0]["measurement_type"], "WEIGHT")
 
     def test_order_item_serializer_fields_are_read_only(self):
         serializer = CheckoutOrderItemSerializer()
@@ -142,6 +231,7 @@ class CheckoutSerializerTests(SimpleTestCase):
                 "order_status",
                 "payment_method",
                 "payment_status",
+                "currency",
                 "items",
                 "subtotal",
                 "shipping_amount",
@@ -166,6 +256,10 @@ class CheckoutSerializerTests(SimpleTestCase):
                     "unit_price": "12.50",
                     "quantity": 2,
                     "line_total": "25.00",
+                    "measurement_type": None,
+                    "base_unit": None,
+                    "package_size_quantity": None,
+                    "package_size_unit": None,
                 }
             ],
         )
@@ -321,6 +415,71 @@ class CheckoutFingerprintTests(SimpleTestCase):
 
         self.assertEqual(first, second)
 
+    def test_v2_fingerprint_is_order_independent_and_excludes_price(self):
+        cart_items = (
+            {
+                "product_id": 9,
+                "quantity": 250,
+                "measurement_type": "WEIGHT",
+                "base_unit": "g",
+                "package_size_quantity": None,
+                "package_size_unit": None,
+            },
+            {
+                "product_id": 3,
+                "quantity": 500,
+                "measurement_type": "VOLUME",
+                "base_unit": "ml",
+                "package_size_quantity": None,
+                "package_size_unit": None,
+            },
+        )
+
+        fingerprint = _create_checkout_fingerprint_v2(
+            delivery_address_id=7,
+            cart_items=tuple(reversed(cart_items)),
+        )
+        same_request = _create_checkout_fingerprint_v2(
+            delivery_address_id=7,
+            cart_items=(
+                {**cart_items[0], "unit_price": "999.0000"},
+                cart_items[1],
+            ),
+        )
+
+        self.assertEqual(fingerprint, same_request)
+        self.assertEqual(len(fingerprint), 64)
+        self.assertRegex(fingerprint, r"\A[0-9a-f]{64}\Z")
+
+    def test_v2_fingerprint_accepts_legacy_items_in_mixed_carts(self):
+        measured_item = {
+            "product_id": 9,
+            "quantity": 250,
+            "measurement_type": "WEIGHT",
+            "base_unit": "g",
+            "package_size_quantity": None,
+            "package_size_unit": None,
+        }
+        legacy_item = {
+            "product_id": 3,
+            "quantity": 2,
+            "measurement_type": None,
+            "base_unit": None,
+            "package_size_quantity": None,
+            "package_size_unit": None,
+        }
+
+        fingerprint = _create_checkout_fingerprint_v2(
+            delivery_address_id=7,
+            cart_items=(measured_item, legacy_item),
+        )
+        reordered = _create_checkout_fingerprint_v2(
+            delivery_address_id=7,
+            cart_items=(legacy_item, measured_item),
+        )
+
+        self.assertEqual(fingerprint, reordered)
+
 
 class CheckoutServiceTests(TestCase):
     def setUp(self):
@@ -366,7 +525,7 @@ class CheckoutServiceTests(TestCase):
         self.address = self.create_address(user=self.customer)
 
     def make_product(self, *, suffix, name, sku, price, initial_stock):
-        return create_product(
+        product = create_product(
             actor=self.stock_admin,
             validated_data={
                 "name": name,
@@ -377,6 +536,63 @@ class CheckoutServiceTests(TestCase):
                 "initial_stock": initial_stock,
             },
         )
+        product.measurement_type = "COUNT"
+        product.base_unit = "pc"
+        product.price_per_base_unit = Decimal(price)
+        product.minimum_quantity = 1
+        product.quantity_step = 1
+        product.currency = "INR"
+        product.stock_unit_verified = True
+        product.save(
+            update_fields=(
+                "measurement_type",
+                "base_unit",
+                "price_per_base_unit",
+                "minimum_quantity",
+                "quantity_step",
+                "currency",
+                "stock_unit_verified",
+            )
+        )
+        return product
+
+    def create_measured_product(
+        self,
+        *,
+        suffix,
+        measurement_type,
+        base_unit,
+        price_per_base_unit,
+        initial_stock,
+        minimum_quantity=1,
+        quantity_step=1,
+        package_size_quantity=None,
+        package_size_unit=None,
+        stock_unit_verified=True,
+        price=None,
+    ):
+        product = create_product(
+            actor=self.stock_admin,
+            validated_data={
+                "name": f"Measured {suffix}",
+                "slug": f"checkout-measured-{suffix}",
+                "sku": f"CHECKOUT-MEASURED-{suffix.upper()}",
+                "category": self.category,
+                "price": Decimal(price or "1.00"),
+                "initial_stock": initial_stock,
+            },
+        )
+        product.measurement_type = measurement_type
+        product.base_unit = base_unit
+        product.price_per_base_unit = Decimal(price_per_base_unit)
+        product.minimum_quantity = minimum_quantity
+        product.quantity_step = quantity_step
+        product.package_size_quantity = package_size_quantity
+        product.package_size_unit = package_size_unit
+        product.currency = "INR"
+        product.stock_unit_verified = stock_unit_verified
+        product.save()
+        return product
 
     def create_address(self, *, user, suffix="home"):
         return DeliveryAddress.objects.create(
@@ -479,6 +695,528 @@ class CheckoutServiceTests(TestCase):
         self.assertEqual(order.delivery_recipient_name, "Recipient home")
         self.assertEqual(order.delivery_address_line1, "home street")
         self.assertEqual(order.delivery_city, "Bengaluru")
+
+    def test_checkout_succeeds_with_backfilled_measurement_snapshot(self):
+        product = self.create_measured_product(
+            suffix="backfilled-snapshot",
+            measurement_type="WEIGHT",
+            base_unit="g",
+            price_per_base_unit="0.1800",
+            initial_stock=1000,
+            minimum_quantity=250,
+            quantity_step=250,
+            stock_unit_verified=True,
+        )
+        cart = Cart.objects.create(user=self.customer)
+        CartItem.objects.create(
+            cart=cart,
+            product=product,
+            quantity=250,
+            measurement_type="WEIGHT",
+            base_unit="g",
+        )
+
+        order = self.checkout()
+
+        item = OrderItem.objects.get(order=order, product=product)
+        self.assertEqual(item.measurement_type, "WEIGHT")
+        self.assertEqual(item.base_unit, "g")
+        self.assertEqual(item.quantity, 250)
+        product.refresh_from_db()
+        self.assertEqual(product.stock_quantity, 750)
+
+    def test_weight_checkout_uses_base_unit_price_and_snapshot(self):
+        product = self.create_measured_product(
+            suffix="weight",
+            measurement_type="WEIGHT",
+            base_unit="g",
+            price_per_base_unit="0.1800",
+            initial_stock=1000,
+            minimum_quantity=250,
+            quantity_step=250,
+        )
+        self.add_to_cart(product, quantity=250)
+
+        order = self.checkout()
+
+        item = OrderItem.objects.get(order=order)
+        self.assertEqual(order.currency, "INR")
+        self.assertEqual(order.fingerprint_version, 2)
+        self.assertEqual(item.measurement_type, "WEIGHT")
+        self.assertEqual(item.base_unit, "g")
+        self.assertEqual(item.unit_price, Decimal("0.1800"))
+        self.assertEqual(item.line_total, Decimal("45.00"))
+        self.assertEqual(order.subtotal, Decimal("45.00"))
+        self.assertEqual(order.shipping_amount, Decimal("40.00"))
+        response_data = CheckoutOrderResponseSerializer(order).data
+        self.assertEqual(response_data["currency"], "INR")
+        self.assertEqual(response_data["items"][0]["unit_price"], "0.1800")
+        self.assertEqual(response_data["items"][0]["measurement_type"], "WEIGHT")
+        self.assertEqual(response_data["items"][0]["base_unit"], "g")
+        self.assertIsNone(response_data["items"][0]["package_size_quantity"])
+        self.assertIsNone(response_data["items"][0]["package_size_unit"])
+
+    def test_volume_checkout_uses_base_unit_price(self):
+        product = self.create_measured_product(
+            suffix="volume",
+            measurement_type="VOLUME",
+            base_unit="ml",
+            price_per_base_unit="0.0600",
+            initial_stock=1000,
+            minimum_quantity=250,
+            quantity_step=250,
+        )
+        self.add_to_cart(product, quantity=500)
+
+        order = self.checkout()
+
+        item = OrderItem.objects.get(order=order)
+        self.assertEqual(item.measurement_type, "VOLUME")
+        self.assertEqual(item.base_unit, "ml")
+        self.assertEqual(item.line_total, Decimal("30.00"))
+        self.assertEqual(order.subtotal, Decimal("30.00"))
+
+    def test_count_checkout_uses_piece_quantity(self):
+        product = self.create_measured_product(
+            suffix="count",
+            measurement_type="COUNT",
+            base_unit="pc",
+            price_per_base_unit="7.0000",
+            initial_stock=10,
+        )
+        self.add_to_cart(product, quantity=2)
+
+        order = self.checkout()
+
+        item = OrderItem.objects.get(order=order)
+        self.assertEqual(item.measurement_type, "COUNT")
+        self.assertEqual(item.base_unit, "pc")
+        self.assertEqual(item.line_total, Decimal("14.00"))
+
+    def test_package_checkout_snapshots_package_details(self):
+        product = self.create_measured_product(
+            suffix="package",
+            measurement_type="PACKAGE",
+            base_unit="pack",
+            price_per_base_unit="180.0000",
+            initial_stock=10,
+            package_size_quantity=125,
+            package_size_unit="g",
+        )
+        self.add_to_cart(product, quantity=2)
+
+        order = self.checkout()
+
+        item = OrderItem.objects.get(order=order)
+        self.assertEqual(item.measurement_type, "PACKAGE")
+        self.assertEqual(item.base_unit, "pack")
+        self.assertEqual(item.package_size_quantity, 125)
+        self.assertEqual(item.package_size_unit, "g")
+        self.assertEqual(item.line_total, Decimal("360.00"))
+        response_data = CheckoutOrderResponseSerializer(order).data
+        self.assertEqual(response_data["currency"], "INR")
+        self.assertEqual(response_data["items"][0]["measurement_type"], "PACKAGE")
+        self.assertEqual(response_data["items"][0]["base_unit"], "pack")
+        self.assertEqual(response_data["items"][0]["package_size_quantity"], 125)
+        self.assertEqual(response_data["items"][0]["package_size_unit"], "g")
+
+    def test_measured_line_total_rounds_half_up(self):
+        product = self.create_measured_product(
+            suffix="half-up",
+            measurement_type="COUNT",
+            base_unit="pc",
+            price_per_base_unit="0.0050",
+            initial_stock=5,
+        )
+        self.add_to_cart(product, quantity=1)
+
+        order = self.checkout()
+
+        item = OrderItem.objects.get(order=order)
+        self.assertEqual(item.line_total, Decimal("0.01"))
+        self.assertEqual(order.subtotal, Decimal("0.01"))
+        item.full_clean()
+
+    def test_measured_line_total_must_match_rounded_amount(self):
+        product = self.create_measured_product(
+            suffix="invalid-line-total",
+            measurement_type="COUNT",
+            base_unit="pc",
+            price_per_base_unit="0.0050",
+            initial_stock=5,
+        )
+        self.add_to_cart(product, quantity=1)
+        order = self.checkout()
+        item = OrderItem.objects.get(order=order)
+        self.assertEqual(item.line_total, Decimal("0.01"))
+
+        item.line_total = Decimal("0.02")
+        with self.assertRaises(ValidationError):
+            item.full_clean()
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                item.save(update_fields=("line_total",))
+
+        item.refresh_from_db()
+        self.assertEqual(item.line_total, Decimal("0.01"))
+
+    def test_measured_quantity_below_minimum_or_off_step_is_rejected(self):
+        for suffix, quantity in (("minimum", 200), ("step", 300)):
+            with self.subTest(suffix=suffix):
+                product = self.create_measured_product(
+                    suffix=suffix,
+                    measurement_type="WEIGHT",
+                    base_unit="g",
+                    price_per_base_unit="0.1800",
+                    initial_stock=1000,
+                    minimum_quantity=250,
+                    quantity_step=250,
+                )
+                cart = Cart.objects.create(user=self.customer)
+                CartItem.objects.create(
+                    cart=cart,
+                    product=product,
+                    quantity=quantity,
+                    measurement_type="WEIGHT",
+                    base_unit="g",
+                )
+
+                with self.assertRaises(ValidationError):
+                    self.checkout()
+
+                self.assertFalse(Order.objects.filter(customer=self.customer).exists())
+                product.refresh_from_db()
+                self.assertEqual(product.stock_quantity, 1000)
+                cart.delete()
+
+    def test_checkout_revalidates_minimum_and_step_after_cart_add(self):
+        for suffix, field, changed_value in (
+            ("changed-minimum", "minimum_quantity", 750),
+            ("changed-step", "quantity_step", 300),
+        ):
+            with self.subTest(field=field):
+                product = self.create_measured_product(
+                    suffix=suffix,
+                    measurement_type="WEIGHT",
+                    base_unit="g",
+                    price_per_base_unit="0.1800",
+                    initial_stock=1000,
+                    minimum_quantity=250,
+                    quantity_step=250,
+                )
+                self.add_to_cart(product, quantity=500)
+                setattr(product, field, changed_value)
+                product.save(update_fields=(field,))
+                initial_ledger_count = InventoryTransaction.objects.filter(
+                    product=product,
+                ).count()
+
+                with self.assertRaises(ValidationError):
+                    self.checkout(idempotency_key=f"changed-{field}")
+
+                self.assertFalse(
+                    Order.objects.filter(customer=self.customer).exists()
+                )
+                product.refresh_from_db()
+                self.assertEqual(product.stock_quantity, 1000)
+                self.assertEqual(
+                    InventoryTransaction.objects.filter(product=product).count(),
+                    initial_ledger_count,
+                )
+                self.assertTrue(
+                    CartItem.objects.filter(
+                        cart__user=self.customer,
+                        product=product,
+                    ).exists()
+                )
+                Cart.objects.filter(user=self.customer).delete()
+
+    def test_unverified_measured_stock_is_rejected(self):
+        product = self.create_measured_product(
+            suffix="unverified",
+            measurement_type="WEIGHT",
+            base_unit="g",
+            price_per_base_unit="0.1800",
+            initial_stock=1000,
+            minimum_quantity=250,
+            quantity_step=250,
+            stock_unit_verified=False,
+        )
+        cart = Cart.objects.create(user=self.customer)
+        CartItem.objects.create(
+            cart=cart,
+            product=product,
+            quantity=250,
+            measurement_type="WEIGHT",
+            base_unit="g",
+        )
+
+        with self.assertRaises(ValidationError):
+            self.checkout()
+
+        self.assertFalse(Order.objects.filter(customer=self.customer).exists())
+        product.refresh_from_db()
+        self.assertEqual(product.stock_quantity, 1000)
+
+    def test_insufficient_verified_stock_is_rejected(self):
+        product = self.create_measured_product(
+            suffix="insufficient",
+            measurement_type="VOLUME",
+            base_unit="ml",
+            price_per_base_unit="0.0600",
+            initial_stock=499,
+            minimum_quantity=250,
+            quantity_step=250,
+        )
+        cart = Cart.objects.create(user=self.customer)
+        CartItem.objects.create(
+            cart=cart,
+            product=product,
+            quantity=500,
+            measurement_type="VOLUME",
+            base_unit="ml",
+        )
+
+        with self.assertRaises(ValidationError):
+            self.checkout()
+
+        self.assertFalse(Order.objects.filter(customer=self.customer).exists())
+        product.refresh_from_db()
+        self.assertEqual(product.stock_quantity, 499)
+
+    def test_stale_cart_measurement_snapshot_is_rejected(self):
+        product = self.create_measured_product(
+            suffix="stale",
+            measurement_type="WEIGHT",
+            base_unit="g",
+            price_per_base_unit="0.1800",
+            initial_stock=1000,
+            minimum_quantity=250,
+            quantity_step=250,
+        )
+        self.add_to_cart(product, quantity=250)
+        CartItem.objects.filter(cart__user=self.customer).update(
+            measurement_type="VOLUME",
+            base_unit="ml",
+        )
+
+        with self.assertRaises(ValidationError):
+            self.checkout()
+
+        self.assertFalse(Order.objects.filter(customer=self.customer).exists())
+
+    def test_legacy_unconfigured_product_preserves_checkout_behavior(self):
+        self.apples.measurement_type = None
+        self.apples.base_unit = None
+        self.apples.price_per_base_unit = None
+        self.apples.minimum_quantity = None
+        self.apples.quantity_step = None
+        self.apples.currency = None
+        self.apples.save(
+            update_fields=(
+                "measurement_type",
+                "base_unit",
+                "price_per_base_unit",
+                "minimum_quantity",
+                "quantity_step",
+                "currency",
+            )
+        )
+        self.add_to_cart(self.apples, quantity=2)
+
+        order = self.checkout(idempotency_key="legacy-checkout")
+
+        item = OrderItem.objects.get(order=order, product=self.apples)
+        self.assertEqual(order.fingerprint_version, 1)
+        self.assertEqual(order.subtotal, Decimal("200.00"))
+        self.assertEqual(item.unit_price, Decimal("100.0000"))
+        self.assertEqual(item.quantity, 2)
+        self.assertEqual(item.line_total, Decimal("200.00"))
+        self.assertIsNone(item.measurement_type)
+        self.assertIsNone(item.base_unit)
+        self.assertEqual(
+            CheckoutOrderItemSerializer(item).data["unit_price"],
+            "100.00",
+        )
+        self.apples.refresh_from_db()
+        self.assertEqual(self.apples.stock_quantity, 18)
+
+    def test_mixed_measured_and_legacy_cart_checks_out_and_retries(self):
+        measured_product = self.create_measured_product(
+            suffix="mixed-measured",
+            measurement_type="WEIGHT",
+            base_unit="g",
+            price_per_base_unit="0.1800",
+            initial_stock=1000,
+            minimum_quantity=250,
+            quantity_step=250,
+        )
+        self.apples.measurement_type = None
+        self.apples.base_unit = None
+        self.apples.price_per_base_unit = None
+        self.apples.minimum_quantity = None
+        self.apples.quantity_step = None
+        self.apples.currency = None
+        self.apples.save(
+            update_fields=(
+                "measurement_type",
+                "base_unit",
+                "price_per_base_unit",
+                "minimum_quantity",
+                "quantity_step",
+                "currency",
+            )
+        )
+
+        self.add_to_cart(measured_product, quantity=250)
+        self.add_to_cart(self.apples, quantity=1)
+        cart_data = CartSerializer(
+            Cart.objects.get(user=self.customer),
+        ).data
+        self.assertEqual(cart_data["subtotal"], "145.00")
+        cart_lines = {
+            item["product_id"]: item["line_total"]
+            for item in cart_data["items"]
+        }
+        original_stock = {
+            measured_product.pk: measured_product.stock_quantity,
+            self.apples.pk: self.apples.stock_quantity,
+        }
+
+        order = self.checkout(idempotency_key="checkout-mixed-cart")
+
+        measured_product.refresh_from_db()
+        self.apples.refresh_from_db()
+        self.assertEqual(order.fingerprint_version, 2)
+        self.assertEqual(order.subtotal, Decimal("145.00"))
+        measured_item = OrderItem.objects.get(
+            order=order,
+            product=measured_product,
+        )
+        legacy_item = OrderItem.objects.get(order=order, product=self.apples)
+        self.assertEqual(measured_item.line_total, Decimal(cart_lines[measured_product.pk]))
+        self.assertEqual(legacy_item.line_total, Decimal(cart_lines[self.apples.pk]))
+        self.assertEqual(measured_item.measurement_type, "WEIGHT")
+        self.assertEqual(measured_item.base_unit, "g")
+        self.assertIsNone(legacy_item.measurement_type)
+        self.assertIsNone(legacy_item.base_unit)
+        self.assertEqual(
+            measured_product.stock_quantity,
+            original_stock[measured_product.pk] - 250,
+        )
+        self.assertEqual(
+            self.apples.stock_quantity,
+            original_stock[self.apples.pk] - 1,
+        )
+
+        stock_after_checkout = {
+            measured_product.pk: measured_product.stock_quantity,
+            self.apples.pk: self.apples.stock_quantity,
+        }
+        self.add_to_cart(measured_product, quantity=250)
+        self.add_to_cart(self.apples, quantity=1)
+        retried_order = self.checkout(idempotency_key="checkout-mixed-cart")
+
+        measured_product.refresh_from_db()
+        self.apples.refresh_from_db()
+        self.assertEqual(retried_order.pk, order.pk)
+        self.assertEqual(
+            measured_product.stock_quantity,
+            stock_after_checkout[measured_product.pk],
+        )
+        self.assertEqual(
+            self.apples.stock_quantity,
+            stock_after_checkout[self.apples.pk],
+        )
+        self.assertEqual(
+            Order.objects.filter(customer=self.customer).count(),
+            1,
+        )
+
+    def test_historical_v1_retry_returns_original_order_without_rededuction(self):
+        self.apples.measurement_type = None
+        self.apples.base_unit = None
+        self.apples.price_per_base_unit = None
+        self.apples.minimum_quantity = None
+        self.apples.quantity_step = None
+        self.apples.currency = None
+        self.apples.save(
+            update_fields=(
+                "measurement_type",
+                "base_unit",
+                "price_per_base_unit",
+                "minimum_quantity",
+                "quantity_step",
+                "currency",
+            )
+        )
+
+        quantity = 2
+        self.add_to_cart(self.apples, quantity=quantity)
+        idempotency_key = b"historical-v1-retry"
+        request_fingerprint = _create_checkout_fingerprint(
+            delivery_address_id=self.address.pk,
+            cart_items=[
+                {
+                    "product_id": self.apples.pk,
+                    "quantity": quantity,
+                }
+            ],
+        )
+        existing_order = Order.objects.create(
+            order_number="HISTORICAL-V1-RETRY",
+            customer=self.customer,
+            delivery_address=self.address,
+            delivery_recipient_name=self.address.recipient_name,
+            delivery_phone_number=self.address.phone_number,
+            delivery_address_line1=self.address.address_line1,
+            delivery_address_line2=self.address.address_line2,
+            delivery_city=self.address.city,
+            delivery_state=self.address.state,
+            delivery_postal_code=self.address.postal_code,
+            delivery_country=self.address.country,
+            delivery_landmark=self.address.landmark,
+            subtotal=Decimal("200.00"),
+            shipping_amount=Decimal("40.00"),
+            tax_amount=Decimal("0.00"),
+            discount_amount=Decimal("0.00"),
+            total_amount=Decimal("240.00"),
+            payment_method=Order.PaymentMethod.COD,
+            payment_status=Order.PaymentStatus.PENDING,
+            order_status=Order.Status.PENDING,
+            idempotency_key=idempotency_key,
+            fingerprint_version=1,
+            request_fingerprint=request_fingerprint,
+        )
+        OrderItem.objects.create(
+            order=existing_order,
+            product=self.apples,
+            product_name=self.apples.name,
+            product_sku=self.apples.sku,
+            unit_price=Decimal("100.00"),
+            quantity=quantity,
+            line_total=Decimal("200.00"),
+        )
+        original_stock = self.apples.stock_quantity
+        original_order_count = Order.objects.filter(customer=self.customer).count()
+
+        retried_order = create_order_from_cart(
+            customer=self.customer,
+            delivery_address_id=self.address.pk,
+            idempotency_key="historical-v1-retry",
+        )
+
+        self.apples.refresh_from_db()
+        self.assertEqual(retried_order.pk, existing_order.pk)
+        self.assertEqual(self.apples.stock_quantity, original_stock)
+        self.assertEqual(
+            Order.objects.filter(customer=self.customer).count(),
+            original_order_count,
+        )
+        self.assertFalse(
+            InventoryTransaction.objects.filter(order=existing_order).exists()
+        )
 
     def test_checkout_charges_shipping_below_499(self):
         self.add_to_cart(quantity=1)
@@ -667,6 +1405,34 @@ class CheckoutServiceTests(TestCase):
         )
         self.assertEqual(Order.objects.filter(customer=self.customer).count(), 1)
 
+    def test_v2_retry_replays_when_current_product_price_changes(self):
+        product = self.create_measured_product(
+            suffix="price-change",
+            measurement_type="WEIGHT",
+            base_unit="g",
+            price_per_base_unit="0.1800",
+            initial_stock=1000,
+            minimum_quantity=250,
+            quantity_step=250,
+        )
+        self.add_to_cart(product, quantity=250)
+        original_order = self.checkout(
+            idempotency_key="checkout-retry-price-change"
+        )
+
+        product.price_per_base_unit = Decimal("9.9999")
+        product.save(update_fields=("price_per_base_unit",))
+        product.refresh_from_db()
+        self.add_to_cart(product, quantity=250)
+
+        retried_order = self.checkout(
+            idempotency_key="checkout-retry-price-change"
+        )
+
+        self.assertEqual(retried_order.pk, original_order.pk)
+        original_item = OrderItem.objects.get(order=original_order)
+        self.assertEqual(original_item.unit_price, Decimal("0.1800"))
+
     def test_same_key_with_different_nonempty_cart_is_rejected(self):
         self.add_to_cart(quantity=2)
         original_order = self.checkout(idempotency_key="checkout-retry-changed")
@@ -850,6 +1616,175 @@ class CheckoutServiceTests(TestCase):
         self.assertEqual(
             OrderAuditLog.objects.filter(order=order).count(),
             1,
+        )
+
+    def test_measured_weight_cancellation_restores_250_base_units(self):
+        product = self.create_measured_product(
+            suffix="cancel-weight",
+            measurement_type="WEIGHT",
+            base_unit="g",
+            price_per_base_unit="0.1800",
+            initial_stock=1000,
+            minimum_quantity=250,
+            quantity_step=250,
+        )
+        order = self.create_order_for_cancellation(
+            items=[(product, 250)],
+        )
+        item = order.items.get(product=product)
+        self.assertEqual(item.quantity, 250)
+        self.assertEqual(item.measurement_type, "WEIGHT")
+        self.assertEqual(item.base_unit, "g")
+        product.refresh_from_db()
+        self.assertEqual(product.stock_quantity, 750)
+
+        cancel_order(order_id=order.pk, customer=self.customer)
+
+        product.refresh_from_db()
+        self.assertEqual(product.stock_quantity, 1000)
+        restoration = InventoryTransaction.objects.get(
+            order=order,
+            product=product,
+            transaction_type=InventoryTransactionType.ORDER_CANCELLED,
+        )
+        self.assertEqual(restoration.quantity, 250)
+        self.assertEqual(restoration.previous_stock, 750)
+        self.assertEqual(restoration.new_stock, 1000)
+
+    def test_measured_volume_cancellation_restores_500_base_units(self):
+        product = self.create_measured_product(
+            suffix="cancel-volume",
+            measurement_type="VOLUME",
+            base_unit="ml",
+            price_per_base_unit="0.0600",
+            initial_stock=1000,
+            minimum_quantity=250,
+            quantity_step=250,
+        )
+        order = self.create_order_for_cancellation(
+            items=[(product, 500)],
+        )
+        item = order.items.get(product=product)
+        self.assertEqual(item.quantity, 500)
+        self.assertEqual(item.measurement_type, "VOLUME")
+        self.assertEqual(item.base_unit, "ml")
+        product.refresh_from_db()
+        self.assertEqual(product.stock_quantity, 500)
+
+        cancel_order(order_id=order.pk, customer=self.customer)
+
+        product.refresh_from_db()
+        self.assertEqual(product.stock_quantity, 1000)
+        restoration = InventoryTransaction.objects.get(
+            order=order,
+            product=product,
+            transaction_type=InventoryTransactionType.ORDER_CANCELLED,
+        )
+        self.assertEqual(restoration.quantity, 500)
+        self.assertEqual(restoration.previous_stock, 500)
+        self.assertEqual(restoration.new_stock, 1000)
+
+    def test_measured_cancellation_uses_stored_item_quantity_after_reconfiguration(self):
+        product = self.create_measured_product(
+            suffix="cancel-reconfigured",
+            measurement_type="WEIGHT",
+            base_unit="g",
+            price_per_base_unit="0.1800",
+            initial_stock=1000,
+            minimum_quantity=250,
+            quantity_step=250,
+        )
+        order = self.create_order_for_cancellation(
+            items=[(product, 250)],
+        )
+
+        product.measurement_type = "VOLUME"
+        product.base_unit = "ml"
+        product.price_per_base_unit = Decimal("0.0600")
+        product.save(
+            update_fields=(
+                "measurement_type",
+                "base_unit",
+                "price_per_base_unit",
+            )
+        )
+
+        cancel_order(order_id=order.pk, customer=self.customer)
+
+        product.refresh_from_db()
+        self.assertEqual(product.stock_quantity, 1000)
+        item = order.items.get(product=product)
+        restoration = InventoryTransaction.objects.get(
+            order=order,
+            product=product,
+            transaction_type=InventoryTransactionType.ORDER_CANCELLED,
+        )
+        self.assertEqual(item.quantity, 250)
+        self.assertEqual(restoration.quantity, item.quantity)
+
+    def test_measured_cancellation_restores_when_stock_unit_is_unverified(self):
+        product = self.create_measured_product(
+            suffix="cancel-unverified",
+            measurement_type="WEIGHT",
+            base_unit="g",
+            price_per_base_unit="0.1800",
+            initial_stock=1000,
+            minimum_quantity=250,
+            quantity_step=250,
+        )
+        order = self.create_order_for_cancellation(
+            items=[(product, 250)],
+        )
+        product.stock_unit_verified = False
+        product.save(update_fields=("stock_unit_verified",))
+
+        cancel_order(order_id=order.pk, customer=self.customer)
+
+        product.refresh_from_db()
+        self.assertEqual(product.stock_quantity, 1000)
+        self.assertEqual(
+            InventoryTransaction.objects.filter(
+                order=order,
+                product=product,
+                transaction_type=InventoryTransactionType.ORDER_CANCELLED,
+            ).count(),
+            1,
+        )
+
+    def test_measured_cancellation_retry_does_not_duplicate_restoration(self):
+        product = self.create_measured_product(
+            suffix="cancel-retry",
+            measurement_type="WEIGHT",
+            base_unit="g",
+            price_per_base_unit="0.1800",
+            initial_stock=1000,
+            minimum_quantity=250,
+            quantity_step=250,
+        )
+        order = self.create_order_for_cancellation(
+            items=[(product, 250)],
+        )
+
+        cancel_order(order_id=order.pk, customer=self.customer)
+        product.refresh_from_db()
+        stock_after_cancellation = product.stock_quantity
+
+        with self.assertRaises(ValidationError):
+            cancel_order(order_id=order.pk, customer=self.customer)
+
+        product.refresh_from_db()
+        self.assertEqual(product.stock_quantity, stock_after_cancellation)
+        self.assertEqual(
+            InventoryTransaction.objects.filter(
+                order=order,
+                product=product,
+                transaction_type=InventoryTransactionType.ORDER_CANCELLED,
+            ).count(),
+            1,
+        )
+        self.assertEqual(
+            InventoryTransaction.objects.filter(order=order).count(),
+            2,
         )
 
     def test_cancellation_restores_each_product_and_creates_one_ledger_entry(
@@ -1176,7 +2111,7 @@ class CheckoutAPITests(TestCase):
         self.client = self.authenticated_client(self.customer)
 
     def make_product(self, *, suffix, name, sku, price):
-        return create_product(
+        product = create_product(
             actor=self.stock_admin,
             validated_data={
                 "name": name,
@@ -1187,6 +2122,25 @@ class CheckoutAPITests(TestCase):
                 "initial_stock": 20,
             },
         )
+        product.measurement_type = "COUNT"
+        product.base_unit = "pc"
+        product.price_per_base_unit = Decimal(price)
+        product.minimum_quantity = 1
+        product.quantity_step = 1
+        product.currency = "INR"
+        product.stock_unit_verified = True
+        product.save(
+            update_fields=(
+                "measurement_type",
+                "base_unit",
+                "price_per_base_unit",
+                "minimum_quantity",
+                "quantity_step",
+                "currency",
+                "stock_unit_verified",
+            )
+        )
+        return product
 
     def create_address(self, *, user, suffix="home"):
         return DeliveryAddress.objects.create(
@@ -1460,6 +2414,7 @@ class CheckoutAPITests(TestCase):
         response = self.post_checkout()
 
         self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.data["currency"], "INR")
         self.assertEqual(response.data["order_status"], Order.Status.PENDING)
         self.assertEqual(
             response.data["payment_method"],
@@ -1490,9 +2445,13 @@ class CheckoutAPITests(TestCase):
                     "product_id": self.apples.pk,
                     "product_name": "Fresh Apples",
                     "product_sku": "CHECKOUT-API-APPLE",
-                    "unit_price": "100.00",
+                    "unit_price": "100.0000",
                     "quantity": 2,
                     "line_total": "200.00",
+                    "measurement_type": "COUNT",
+                    "base_unit": "pc",
+                    "package_size_quantity": None,
+                    "package_size_unit": None,
                 }
             ],
         )
@@ -1623,6 +2582,7 @@ class CheckoutAPITests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(response.data), 1)
+        self.assertEqual(response.data[0]["currency"], "INR")
 
     def test_empty_order_history_returns_an_empty_list(self):
         response = self.client.get(self.order_history_url())
@@ -1724,9 +2684,13 @@ class CheckoutAPITests(TestCase):
                     "product_id": self.apples.pk,
                     "product_name": "Fresh Apples",
                     "product_sku": "CHECKOUT-API-APPLE",
-                    "unit_price": "100.00",
+                    "unit_price": "100.0000",
                     "quantity": 2,
                     "line_total": "200.00",
+                    "measurement_type": "COUNT",
+                    "base_unit": "pc",
+                    "package_size_quantity": None,
+                    "package_size_unit": None,
                 }
             ],
         )
@@ -1735,6 +2699,7 @@ class CheckoutAPITests(TestCase):
         self.assertEqual(response.data["tax_amount"], "0.00")
         self.assertEqual(response.data["discount_amount"], "0.00")
         self.assertEqual(response.data["total_amount"], "240.00")
+        self.assertEqual(response.data["currency"], "INR")
 
     def test_order_detail_contains_saved_delivery_address_snapshot(self):
         order = self.create_order_for_customer()
@@ -2090,6 +3055,7 @@ class CheckoutAPITests(TestCase):
         self.assertEqual(response.data[0]["tax_amount"], "0.00")
         self.assertEqual(response.data[0]["discount_amount"], "0.00")
         self.assertEqual(response.data[0]["total_amount"], "140.00")
+        self.assertEqual(response.data[0]["currency"], "INR")
         self.assertIn("created_at", response.data[0])
 
     def test_admin_order_list_returns_newest_orders_first(self):
@@ -2172,6 +3138,7 @@ class CheckoutAPITests(TestCase):
         self.assertEqual(response.data["tax_amount"], "0.00")
         self.assertEqual(response.data["discount_amount"], "0.00")
         self.assertEqual(response.data["total_amount"], "240.00")
+        self.assertEqual(response.data["currency"], "INR")
         self.assertIn("created_at", response.data)
 
     def test_admin_order_detail_returns_not_found_for_invalid_id(self):
@@ -2209,9 +3176,13 @@ class CheckoutAPITests(TestCase):
                     "product_id": self.apples.pk,
                     "product_name": "Fresh Apples",
                     "product_sku": "CHECKOUT-API-APPLE",
-                    "unit_price": "100.00",
+                    "unit_price": "100.0000",
                     "quantity": 2,
                     "line_total": "200.00",
+                    "measurement_type": "COUNT",
+                    "base_unit": "pc",
+                    "package_size_quantity": None,
+                    "package_size_unit": None,
                 }
             ],
         )
@@ -2314,6 +3285,7 @@ class CheckoutAPITests(TestCase):
                 self.customer.email,
             )
             self.assertEqual(len(response.data["items"]), 1)
+            self.assertEqual(response.data["currency"], "INR")
 
         order.refresh_from_db()
         self.assertEqual(order.order_status, Order.Status.DELIVERED)

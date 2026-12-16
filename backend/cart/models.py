@@ -4,7 +4,12 @@ from django.core.validators import MinValueValidator
 from django.db import models
 from django.db.models import Q
 
-from products.models import Product
+from products.models import (
+    Product,
+    ProductBaseUnit,
+    ProductMeasurementType,
+    mysql_binary_in,
+)
 
 
 class Cart(models.Model):
@@ -34,6 +39,18 @@ class CartItem(models.Model):
     quantity = models.PositiveIntegerField(
         validators=[MinValueValidator(1)],
     )
+    measurement_type = models.CharField(
+        max_length=8,
+        choices=ProductMeasurementType.choices,
+        blank=True,
+        null=True,
+    )
+    base_unit = models.CharField(
+        max_length=4,
+        choices=ProductBaseUnit.choices,
+        blank=True,
+        null=True,
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -47,6 +64,51 @@ class CartItem(models.Model):
             models.CheckConstraint(
                 condition=Q(quantity__gte=1),
                 name="cartitem_quantity_gte_one",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(
+                        measurement_type__isnull=True,
+                        base_unit__isnull=True,
+                    )
+                    | (
+                        Q(
+                            measurement_type__isnull=False,
+                            base_unit__isnull=False,
+                        )
+                        & (
+                            (
+                                mysql_binary_in(
+                                    "measurement_type",
+                                    ("WEIGHT",),
+                                )
+                                & mysql_binary_in("base_unit", ("g",))
+                            )
+                            | (
+                                mysql_binary_in(
+                                    "measurement_type",
+                                    ("VOLUME",),
+                                )
+                                & mysql_binary_in("base_unit", ("ml",))
+                            )
+                            | (
+                                mysql_binary_in(
+                                    "measurement_type",
+                                    ("COUNT",),
+                                )
+                                & mysql_binary_in("base_unit", ("pc",))
+                            )
+                            | (
+                                mysql_binary_in(
+                                    "measurement_type",
+                                    ("PACKAGE",),
+                                )
+                                & mysql_binary_in("base_unit", ("pack",))
+                            )
+                        )
+                    )
+                ),
+                name="cartitem_measurement_unit_valid",
             ),
         ]
 

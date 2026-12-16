@@ -97,11 +97,7 @@ class OrderStatusUpdateSerializer(serializers.Serializer):
 
 class CheckoutOrderItemSerializer(serializers.ModelSerializer):
     product_id = serializers.IntegerField(read_only=True)
-    unit_price = serializers.DecimalField(
-        max_digits=10,
-        decimal_places=2,
-        read_only=True,
-    )
+    unit_price = serializers.SerializerMethodField()
     line_total = serializers.DecimalField(
         max_digits=10,
         decimal_places=2,
@@ -117,12 +113,21 @@ class CheckoutOrderItemSerializer(serializers.ModelSerializer):
             "unit_price",
             "quantity",
             "line_total",
+            "measurement_type",
+            "base_unit",
+            "package_size_quantity",
+            "package_size_unit",
         )
         read_only_fields = fields
+
+    def get_unit_price(self, item):
+        decimal_places = 4 if item.measurement_type is not None else 2
+        return format(item.unit_price, f".{decimal_places}f")
 
 
 class CheckoutOrderResponseSerializer(serializers.ModelSerializer):
     items = CheckoutOrderItemSerializer(many=True, read_only=True)
+    currency = serializers.CharField(read_only=True, allow_null=True)
     subtotal = serializers.DecimalField(
         max_digits=10,
         decimal_places=2,
@@ -157,6 +162,7 @@ class CheckoutOrderResponseSerializer(serializers.ModelSerializer):
             "order_status",
             "payment_method",
             "payment_status",
+            "currency",
             "items",
             "subtotal",
             "shipping_amount",
@@ -168,6 +174,7 @@ class CheckoutOrderResponseSerializer(serializers.ModelSerializer):
 
 
 class OrderHistorySerializer(serializers.ModelSerializer):
+    currency = serializers.CharField(read_only=True, allow_null=True)
     subtotal = serializers.DecimalField(
         max_digits=10,
         decimal_places=2,
@@ -202,6 +209,7 @@ class OrderHistorySerializer(serializers.ModelSerializer):
             "order_status",
             "payment_method",
             "payment_status",
+            "currency",
             "subtotal",
             "shipping_amount",
             "tax_amount",
@@ -236,6 +244,7 @@ class AdminOrderListSerializer(serializers.ModelSerializer):
         source="customer.email",
         read_only=True,
     )
+    currency = serializers.CharField(read_only=True, allow_null=True)
     subtotal = serializers.DecimalField(
         max_digits=10,
         decimal_places=2,
@@ -271,6 +280,7 @@ class AdminOrderListSerializer(serializers.ModelSerializer):
             "order_status",
             "payment_method",
             "payment_status",
+            "currency",
             "subtotal",
             "shipping_amount",
             "tax_amount",
