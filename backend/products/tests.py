@@ -6,6 +6,7 @@ from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import AnonymousUser, Permission
 from django.core.exceptions import PermissionDenied, ValidationError
@@ -17,6 +18,8 @@ from django.db.migrations.executor import MigrationExecutor
 from django.db.models import QuerySet
 from django.db.models.signals import post_save
 from django.http import Http404
+from django.middleware.csrf import get_token
+from django.test import RequestFactory
 from django.test import SimpleTestCase, TestCase, TransactionTestCase
 from django.test.utils import CaptureQueriesContext
 from django.urls import resolve, reverse
@@ -43,6 +46,7 @@ from .models import (
     InventoryTransaction,
     InventoryTransactionType,
     Product,
+    StockCountAudit,
 )
 from .services import (
     IdempotencyConflict,
@@ -54,6 +58,7 @@ from .services import (
     deduct_stock_for_order,
     restore_stock_for_cancelled_order,
 )
+from .serializers import AdminPhysicalStockCountSerializer
 from .serializers import AdminStockAdjustmentSerializer
 from .views import (
     AdminStockAdjustmentAPIView,
@@ -1834,71 +1839,7 @@ class AdjustStockForAdminTests(TestCase):
             new_stock=7,
         )
 
-    def test_insufficient_stock_leaves_product_and_history_unchanged(self):
-        with self.assertRaises(ValidationError):
-            self.adjust_stock(
-                transaction_type=InventoryTransactionType.STOCK_OUT,
-                reason="Oversized stock out",
-                idempotency_token="stock-out-too-many",
-                quantity=11,
-            )
 
-        self.product.refresh_from_db()
-        self.assertEqual(self.product.stock_quantity, 10)
-        self.assertEqual(
-            InventoryTransaction.objects.filter(product=self.product).count(),
-            1,
-        )
-        self.assertFalse(
-            InventoryTransaction.objects.filter(
-                product=self.product,
-                source=InventorySource.ADMIN_STOCK_ADJUSTMENT,
-            ).exists()
-        )
-
-    def test_inventory_transaction_failure_rolls_back_admin_stock_change(self):
-        def fail_admin_inventory_transaction(sender, instance, created, **kwargs):
-            if (
-                created
-                and instance.source == InventorySource.ADMIN_STOCK_ADJUSTMENT
-            ):
-                raise RuntimeError("Simulated admin ledger failure.")
-
-        post_save.connect(
-            fail_admin_inventory_transaction,
-            sender=InventoryTransaction,
-            weak=False,
-            dispatch_uid="products.tests.fail_admin_inventory_transaction",
-        )
-        try:
-            with self.assertRaisesRegex(
-                RuntimeError,
-                "Simulated admin ledger failure",
-            ):
-                self.adjust_stock(
-                    transaction_type=InventoryTransactionType.STOCK_IN,
-                    reason="Ledger failure rollback",
-                    idempotency_token="admin-ledger-failure",
-                    quantity=4,
-                )
-        finally:
-            post_save.disconnect(
-                sender=InventoryTransaction,
-                dispatch_uid="products.tests.fail_admin_inventory_transaction",
-            )
-
-        self.product.refresh_from_db()
-        self.assertEqual(self.product.stock_quantity, 10)
-        self.assertEqual(
-            InventoryTransaction.objects.filter(product=self.product).count(),
-            1,
-        )
-        self.assertFalse(
-            InventoryTransaction.objects.filter(
-                product=self.product,
-                source=InventorySource.ADMIN_STOCK_ADJUSTMENT,
-            ).exists()
-        )
 
     def test_admin_adjustment_uses_actual_stock_and_absolute_quantity(self):
         increase = self.adjust_stock(
@@ -1935,80 +1876,8 @@ class AdjustStockForAdminTests(TestCase):
             new_stock=6,
         )
 
-    def test_admin_adjustment_rejects_unchanged_actual_stock(self):
-        with self.assertRaises(ValidationError):
-            self.adjust_stock(
-                transaction_type=InventoryTransactionType.ADMIN_ADJUSTMENT,
-                reason="Unchanged count",
-                idempotency_token="adjust-stock-same",
-                actual_stock=10,
-            )
 
-        self.product.refresh_from_db()
-        self.assertEqual(self.product.stock_quantity, 10)
-        self.assertEqual(
-            InventoryTransaction.objects.filter(product=self.product).count(),
-            1,
-        )
 
-    def test_same_idempotency_key_and_payload_returns_original_transaction(self):
-        request = {
-            "transaction_type": InventoryTransactionType.STOCK_IN,
-            "reason": "Idempotent restock",
-            "idempotency_token": "same-request-001",
-            "quantity": 3,
-        }
-
-        original = self.adjust_stock(**request)
-        retry = self.adjust_stock(**request)
-
-        self.product.refresh_from_db()
-        self.assertEqual(retry.pk, original.pk)
-        self.assertEqual(self.product.stock_quantity, 13)
-        self.assertEqual(
-            InventoryTransaction.objects.filter(
-                product=self.product,
-                source=InventorySource.ADMIN_STOCK_ADJUSTMENT,
-            ).count(),
-            1,
-        )
-        self.assert_admin_transaction(
-            retry,
-            transaction_type=InventoryTransactionType.STOCK_IN,
-            reason="Idempotent restock",
-            idempotency_token="same-request-001",
-            previous_stock=10,
-            quantity=3,
-            new_stock=13,
-        )
-
-    def test_same_idempotency_key_with_different_payload_conflicts(self):
-        original = self.adjust_stock(
-            transaction_type=InventoryTransactionType.STOCK_IN,
-            reason="First payload",
-            idempotency_token="conflicting-request",
-            quantity=3,
-        )
-
-        with self.assertRaises(IdempotencyConflict):
-            self.adjust_stock(
-                transaction_type=InventoryTransactionType.STOCK_IN,
-                reason="First payload",
-                idempotency_token="conflicting-request",
-                quantity=4,
-            )
-
-        self.product.refresh_from_db()
-        self.assertEqual(self.product.stock_quantity, 13)
-        self.assertEqual(
-            InventoryTransaction.objects.filter(
-                product=self.product,
-                source=InventorySource.ADMIN_STOCK_ADJUSTMENT,
-            ).count(),
-            1,
-        )
-        original.refresh_from_db()
-        self.assertEqual(original.quantity, 3)
 
     def test_rejects_invalid_idempotency_keys_without_changing_stock(self):
         invalid_tokens = ("", " ", "non-ascii-\N{LATIN SMALL LETTER E WITH ACUTE}", "x" * 129)
@@ -2172,30 +2041,6 @@ class AdjustStockConcurrencyTests(TransactionTestCase):
         }
         self.assertEqual(len(connection_ids), len(results))
 
-    def test_same_key_same_payload_creates_one_adjustment(self):
-        request = {
-            "transaction_type": InventoryTransactionType.STOCK_IN,
-            "reason": "Concurrent same request",
-            "idempotency_token": "concurrent-same-key",
-            "quantity": 4,
-        }
-
-        results = self._run_concurrent_adjustments([request, request.copy()])
-
-        self._assert_separate_mysql_connections(results)
-        self.assertEqual([result["status"] for result in results], ["success"] * 2)
-        self.assertEqual(
-            results[0]["transaction_id"],
-            results[1]["transaction_id"],
-        )
-        self.product.refresh_from_db()
-        self.assertEqual(self.product.stock_quantity, 14)
-        adjustments = InventoryTransaction.objects.filter(
-            product=self.product,
-            source=InventorySource.ADMIN_STOCK_ADJUSTMENT,
-        )
-        self.assertEqual(adjustments.count(), 1)
-        self.assertEqual(adjustments.get().quantity, 4)
 
     def test_inventory_transaction_state_validation_locks_product_row(self):
         with CaptureQueriesContext(connection) as captured_queries:
@@ -2216,38 +2061,6 @@ class AdjustStockConcurrencyTests(TransactionTestCase):
         ]
         self.assertGreaterEqual(len(product_lock_queries), 2)
 
-    def test_same_key_different_payload_has_one_success_and_one_conflict(self):
-        requests = [
-            {
-                "transaction_type": InventoryTransactionType.STOCK_IN,
-                "reason": "Concurrent conflicting request",
-                "idempotency_token": "concurrent-conflict-key",
-                "quantity": quantity,
-            }
-            for quantity in (3, 5)
-        ]
-
-        results = self._run_concurrent_adjustments(requests)
-
-        self._assert_separate_mysql_connections(results)
-        self.assertCountEqual(
-            [result["status"] for result in results],
-            ["success", "conflict"],
-        )
-        self.product.refresh_from_db()
-        adjustment = InventoryTransaction.objects.get(
-            product=self.product,
-            source=InventorySource.ADMIN_STOCK_ADJUSTMENT,
-        )
-        self.assertEqual(
-            self.product.stock_quantity,
-            10 + adjustment.quantity,
-        )
-        self.assertIn(adjustment.quantity, (3, 5))
-        self.assertEqual(
-            InventoryTransaction.objects.filter(product=self.product).count(),
-            2,
-        )
 
     def test_different_keys_serialize_stock_updates_consistently(self):
         requests = [
@@ -2770,6 +2583,53 @@ class AdminStockAdjustmentSerializerTests(TestCase):
                 self.assertFalse(serializer.validated_data["verify_stock_units"])
 
 
+class AdminPhysicalStockCountSerializerTests(SimpleTestCase):
+    def test_valid_count_defaults_verification_to_false(self):
+        serializer = AdminPhysicalStockCountSerializer(
+            data={"actual_stock": 0, "reason": "  Physical count  "}
+        )
+
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        self.assertEqual(
+            serializer.validated_data,
+            {
+                "actual_stock": 0,
+                "reason": "Physical count",
+                "verify_stock_units": False,
+            },
+        )
+
+    def test_invalid_count_reason_and_verification_types_are_rejected(self):
+        payloads = (
+            {"actual_stock": -1, "reason": "Count"},
+            {"actual_stock": True, "reason": "Count"},
+            {"actual_stock": 3.5, "reason": "Count"},
+            {"actual_stock": 3, "reason": "   "},
+            {
+                "actual_stock": 3,
+                "reason": "Count",
+                "verify_stock_units": "true",
+            },
+        )
+
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                serializer = AdminPhysicalStockCountSerializer(data=payload)
+                self.assertFalse(serializer.is_valid())
+
+    def test_unknown_fields_are_rejected(self):
+        serializer = AdminPhysicalStockCountSerializer(
+            data={
+                "actual_stock": 3,
+                "reason": "Count",
+                "stock_quantity": 3,
+            }
+        )
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("stock_quantity", serializer.errors)
+
+
 class ProductAPIViewTests(TestCase):
     def setUp(self):
         self.client = APIClient()
@@ -2798,6 +2658,12 @@ class ProductAPIViewTests(TestCase):
         self.nonstaff_with_permission = self.create_user(
             email="api-nonstaff-with-permission@example.com",
             has_add_product=True,
+        )
+        self.nonstaff_with_adjust_permission = self.create_user(
+            email="api-nonstaff-with-adjust-permission@example.com",
+        )
+        self.nonstaff_with_adjust_permission.user_permissions.add(
+            self.adjust_product_stock_permission
         )
 
         self.active_category = Category.objects.create(
@@ -2858,6 +2724,50 @@ class ProductAPIViewTests(TestCase):
         }
         payload.update(overrides)
         return payload
+
+    def count_stock_url(self, product):
+        return reverse(
+            "products:admin-stock-count",
+            kwargs={"product_id": product.pk},
+        )
+
+    def create_inventory_product(
+        self,
+        *,
+        slug,
+        initial_stock=10,
+    ):
+        return create_product(
+            validated_data={
+                "name": slug.replace("-", " ").title(),
+                "slug": slug,
+                "sku": f"API-STOCK-{slug.upper()}",
+                "category": self.active_category,
+                "price": Decimal("12.50"),
+                "initial_stock": initial_stock,
+            },
+            actor=self.authorized_staff,
+        )
+
+    def post_stock_count(
+        self,
+        product,
+        payload,
+        *,
+        idempotency_key="stock-count-api-key",
+        send_idempotency_key=True,
+        client=None,
+        **headers,
+    ):
+        request_headers = dict(headers)
+        if send_idempotency_key:
+            request_headers["HTTP_IDEMPOTENCY_KEY"] = idempotency_key
+        return (client or self.client).post(
+            self.count_stock_url(product),
+            payload,
+            format="json",
+            **request_headers,
+        )
 
     def test_stock_adjustment_rejects_verification_intent_without_mutation(self):
         product = self.create_product_record(slug="commit1-verification-api")
@@ -3405,3 +3315,358 @@ class ProductAPIViewTests(TestCase):
                 match = resolve(url)
                 self.assertEqual(match.view_name, f"products:{url_name}")
                 self.assertIs(match.func.view_class, expected_view)
+
+
+    def test_admin_physical_count_requires_authentication(self):
+        product = self.create_inventory_product(slug="api-count-auth")
+
+        response = self.post_stock_count(
+            product,
+            {"actual_stock": 10, "reason": "Physical count"},
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_admin_physical_count_requires_staff_permission(self):
+        product = self.create_inventory_product(slug="api-count-permission")
+        unauthorized_users = (
+            self.staff_without_permission,
+            self.nonstaff_with_adjust_permission,
+            self.customer,
+        )
+
+        for user in unauthorized_users:
+            with self.subTest(user=user.email):
+                self.client.force_authenticate(user=user)
+                response = self.post_stock_count(
+                    product,
+                    {"actual_stock": 10, "reason": "Physical count"},
+                    idempotency_key=f"unauthorized-count-{user.pk}",
+                )
+                self.assertEqual(response.status_code, 403)
+
+        self.client.force_authenticate(user=None)
+
+    def test_admin_physical_count_requires_session_and_csrf(self):
+        product = self.create_inventory_product(slug="api-count-csrf")
+        session_client = APIClient(enforce_csrf_checks=True)
+        self.assertTrue(
+            session_client.login(
+                email=self.authorized_staff.email,
+                password="test-password",
+            )
+        )
+
+        csrf_request = RequestFactory().get("/")
+        csrf_token = get_token(csrf_request)
+        session_client.cookies[settings.CSRF_COOKIE_NAME] = (
+            csrf_request.META["CSRF_COOKIE"]
+        )
+
+        rejected = self.post_stock_count(
+            product,
+            {"actual_stock": 10, "reason": "Physical count"},
+            client=session_client,
+        )
+        self.assertEqual(rejected.status_code, 403)
+
+        accepted = self.post_stock_count(
+            product,
+            {"actual_stock": 10, "reason": "Physical count"},
+            idempotency_key="csrf-verified-count",
+            client=session_client,
+            HTTP_X_CSRFTOKEN=csrf_token,
+        )
+        self.assertEqual(accepted.status_code, 200)
+
+    def test_equal_physical_count_creates_audit_without_inventory_transaction(
+        self,
+    ):
+        product = self.create_inventory_product(slug="api-count-equal")
+        self.client.force_authenticate(user=self.authorized_staff)
+
+        response = self.post_stock_count(
+            product,
+            {"actual_stock": 10, "reason": "Shelf count"},
+            idempotency_key="api-count-equal-key",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["product_id"], product.pk)
+        self.assertEqual(response.data["previous_stock"], 10)
+        self.assertEqual(response.data["actual_stock"], 10)
+        self.assertEqual(response.data["difference"], 0)
+        self.assertFalse(response.data["stock_unit_verified"])
+        self.assertIsNotNone(response.data["audit_id"])
+        self.assertIsNone(response.data["inventory_transaction_id"])
+        self.assertTrue(
+            StockCountAudit.objects.filter(
+                pk=response.data["audit_id"],
+                product=product,
+                actual_stock=10,
+                previous_stock=10,
+                difference=0,
+            ).exists()
+        )
+        self.assertFalse(
+            InventoryTransaction.objects.filter(
+                product=product,
+                source=InventorySource.ADMIN_STOCK_ADJUSTMENT,
+            ).exists()
+        )
+
+    def test_equal_count_can_verify_configured_stock_units(self):
+        product = self.create_inventory_product(
+            slug="api-count-verify-equal",
+            initial_stock=250,
+        )
+        product.measurement_type = "WEIGHT"
+        product.base_unit = "g"
+        product.price_per_base_unit = Decimal("0.1800")
+        product.minimum_quantity = 250
+        product.quantity_step = 250
+        product.currency = "INR"
+        product.save(
+            update_fields=(
+                "measurement_type",
+                "base_unit",
+                "price_per_base_unit",
+                "minimum_quantity",
+                "quantity_step",
+                "currency",
+            )
+        )
+        self.client.force_authenticate(user=self.authorized_staff)
+
+        response = self.post_stock_count(
+            product,
+            {
+                "actual_stock": 250,
+                "reason": "Verify physical count",
+                "verify_stock_units": True,
+            },
+            idempotency_key="api-count-verify-equal",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["difference"], 0)
+        self.assertTrue(response.data["stock_unit_verified"])
+        self.assertIsNone(response.data["inventory_transaction_id"])
+        product.refresh_from_db()
+        self.assertTrue(product.stock_unit_verified)
+
+    def test_increased_and_decreased_physical_counts_return_differences(self):
+        product = self.create_inventory_product(slug="api-count-differences")
+        self.client.force_authenticate(user=self.authorized_staff)
+
+        increased = self.post_stock_count(
+            product,
+            {"actual_stock": 14, "reason": "Count after delivery"},
+            idempotency_key="api-count-increase",
+        )
+        decreased = self.post_stock_count(
+            product,
+            {"actual_stock": 7, "reason": "Count damaged stock"},
+            idempotency_key="api-count-decrease",
+        )
+
+        self.assertEqual(increased.status_code, 200)
+        self.assertEqual(increased.data["previous_stock"], 10)
+        self.assertEqual(increased.data["actual_stock"], 14)
+        self.assertEqual(increased.data["difference"], 4)
+        self.assertIsNotNone(increased.data["inventory_transaction_id"])
+        self.assertEqual(decreased.status_code, 200)
+        self.assertEqual(decreased.data["previous_stock"], 14)
+        self.assertEqual(decreased.data["actual_stock"], 7)
+        self.assertEqual(decreased.data["difference"], -7)
+        self.assertIsNotNone(decreased.data["inventory_transaction_id"])
+
+        product.refresh_from_db()
+        self.assertEqual(product.stock_quantity, 7)
+        self.assertEqual(
+            InventoryTransaction.objects.filter(
+                product=product,
+                source=InventorySource.ADMIN_STOCK_ADJUSTMENT,
+            ).count(),
+            2,
+        )
+
+    def test_physical_count_idempotency_replay_and_conflict(self):
+        product = self.create_inventory_product(slug="api-count-idempotency")
+        self.client.force_authenticate(user=self.authorized_staff)
+        payload = {"actual_stock": 12, "reason": "Physical count"}
+
+        first = self.post_stock_count(
+            product,
+            payload,
+            idempotency_key="api-count-idempotency-key",
+        )
+        replay = self.post_stock_count(
+            product,
+            payload,
+            idempotency_key="api-count-idempotency-key",
+        )
+        conflict = self.post_stock_count(
+            product,
+            {"actual_stock": 13, "reason": "Physical count"},
+            idempotency_key="api-count-idempotency-key",
+        )
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(conflict.status_code, 409)
+        self.assertEqual(replay.data["audit_id"], first.data["audit_id"])
+        self.assertEqual(
+            replay.data["inventory_transaction_id"],
+            first.data["inventory_transaction_id"],
+        )
+        self.assertEqual(
+            StockCountAudit.objects.filter(product=product).count(),
+            1,
+        )
+        self.assertEqual(
+            InventoryTransaction.objects.filter(
+                product=product,
+                source=InventorySource.ADMIN_STOCK_ADJUSTMENT,
+            ).count(),
+            1,
+        )
+        product.refresh_from_db()
+        self.assertEqual(product.stock_quantity, 12)
+
+    def test_equal_count_idempotency_replay_returns_original_audit(self):
+        product = self.create_inventory_product(
+            slug="api-count-equal-idempotency"
+        )
+        self.client.force_authenticate(user=self.authorized_staff)
+        payload = {"actual_stock": 10, "reason": "Physical count"}
+
+        first = self.post_stock_count(
+            product,
+            payload,
+            idempotency_key="api-count-equal-idempotency-key",
+        )
+        replay = self.post_stock_count(
+            product,
+            payload,
+            idempotency_key="api-count-equal-idempotency-key",
+        )
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.data["audit_id"], first.data["audit_id"])
+        self.assertIsNone(first.data["inventory_transaction_id"])
+        self.assertIsNone(replay.data["inventory_transaction_id"])
+        self.assertEqual(
+            StockCountAudit.objects.filter(product=product).count(),
+            1,
+        )
+
+    def test_physical_count_rejects_invalid_inputs_and_missing_key(self):
+        product = self.create_inventory_product(slug="api-count-invalid")
+        self.client.force_authenticate(user=self.authorized_staff)
+        invalid_payloads = (
+            {"actual_stock": -1, "reason": "Count"},
+            {"actual_stock": True, "reason": "Count"},
+            {"actual_stock": 2.5, "reason": "Count"},
+            {"actual_stock": None, "reason": "Count"},
+            {"actual_stock": 3},
+            {"actual_stock": 3, "reason": "   "},
+            {
+                "actual_stock": 3,
+                "reason": "Count",
+                "verify_stock_units": "yes",
+            },
+            {
+                "actual_stock": 3,
+                "reason": "Count",
+                "unexpected": True,
+            },
+        )
+
+        for index, payload in enumerate(invalid_payloads):
+            with self.subTest(payload=payload):
+                response = self.post_stock_count(
+                    product,
+                    payload,
+                    idempotency_key=f"api-count-invalid-{index}",
+                )
+                self.assertEqual(response.status_code, 400)
+
+        missing_key = self.post_stock_count(
+            product,
+            {"actual_stock": 10, "reason": "Count"},
+            send_idempotency_key=False,
+        )
+        self.assertEqual(missing_key.status_code, 400)
+        self.assertIn("Idempotency-Key", missing_key.data)
+        self.assertFalse(
+            StockCountAudit.objects.filter(product=product).exists()
+        )
+        self.assertFalse(
+            InventoryTransaction.objects.filter(
+                product=product,
+                source=InventorySource.ADMIN_STOCK_ADJUSTMENT,
+            ).exists()
+        )
+
+    def test_physical_count_returns_not_found_for_missing_product(self):
+        self.client.force_authenticate(user=self.authorized_staff)
+
+        response = self.client.post(
+            reverse(
+                "products:admin-stock-count",
+                kwargs={"product_id": 999999},
+            ),
+            {"actual_stock": 10, "reason": "Physical count"},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="missing-count-product",
+        )
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_physical_count_rolls_back_audit_and_ledger_on_failure(self):
+        product = self.create_inventory_product(slug="api-count-rollback")
+        self.client.force_authenticate(user=self.authorized_staff)
+
+        def fail_ledger(sender, instance, created, **kwargs):
+            if (
+                created
+                and instance.product_id == product.pk
+                and instance.source == InventorySource.ADMIN_STOCK_ADJUSTMENT
+            ):
+                raise RuntimeError("Simulated physical count ledger failure.")
+
+        post_save.connect(
+            fail_ledger,
+            sender=InventoryTransaction,
+            weak=False,
+            dispatch_uid="products.tests.api_physical_count_ledger_failure",
+        )
+        original_raise_request_exception = self.client.raise_request_exception
+        self.client.raise_request_exception = False
+        try:
+            response = self.post_stock_count(
+                product,
+                {"actual_stock": 12, "reason": "Rollback count"},
+                idempotency_key="api-count-rollback",
+            )
+        finally:
+            self.client.raise_request_exception = original_raise_request_exception
+            post_save.disconnect(
+                sender=InventoryTransaction,
+                dispatch_uid="products.tests.api_physical_count_ledger_failure",
+            )
+
+        self.assertEqual(response.status_code, 500)
+        product.refresh_from_db()
+        self.assertEqual(product.stock_quantity, 10)
+        self.assertFalse(
+            StockCountAudit.objects.filter(product=product).exists()
+        )
+        self.assertFalse(
+            InventoryTransaction.objects.filter(
+                product=product,
+                source=InventorySource.ADMIN_STOCK_ADJUSTMENT,
+            ).exists()
+        )

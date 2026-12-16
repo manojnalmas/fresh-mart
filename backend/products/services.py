@@ -1,5 +1,7 @@
 import re
 from copy import copy
+from decimal import Decimal
+from typing import NamedTuple
 
 from django.core.exceptions import (
     ImproperlyConfigured,
@@ -12,6 +14,7 @@ from django.utils import timezone
 
 from .idempotency import (
     IdempotencyInputError,
+    UnsupportedFingerprintVersionError,
     fingerprint_for_retry,
     fingerprint_new_request,
     principal_key_for_admin,
@@ -20,11 +23,21 @@ from .idempotency import (
 from .models import (
     Category,
     InventoryActorType,
+    InventoryIdempotencyOperation,
+    InventoryIdempotencyRecord,
+    InventoryIdempotencyRecordStatus,
     InventorySource,
     InventoryTransaction,
     InventoryTransactionType,
     Product,
+    StockCountAudit,
+    fingerprint_for_stock_verification,
 )
+
+
+class StockCountResult(NamedTuple):
+    audit: StockCountAudit
+    inventory_transaction: InventoryTransaction | None
 
 
 def _apply_stock_change_with_ledger(
@@ -183,6 +196,8 @@ def _apply_stock_change_with_ledger(
             expected_payload["actual_stock"] = new_stock
         else:
             expected_payload["quantity"] = quantity
+        if fingerprint_payload.get("verify_stock_units") is True:
+            expected_payload["verify_stock_units"] = True
         if fingerprint_payload != expected_payload:
             raise ValidationError(
                 {
@@ -191,9 +206,14 @@ def _apply_stock_change_with_ledger(
                     )
                 }
             )
-        expected_version, expected_fingerprint = fingerprint_new_request(
-            payload=expected_payload
-        )
+        if fingerprint_payload.get("verify_stock_units") is True:
+            expected_version, expected_fingerprint = (
+                _fingerprint_stock_verification_request(expected_payload)
+            )
+        else:
+            expected_version, expected_fingerprint = fingerprint_new_request(
+                payload=expected_payload
+            )
         if (
             fingerprint_version != expected_version
             or request_fingerprint != expected_fingerprint
@@ -662,7 +682,12 @@ def _is_idempotency_unique_violation(error):
         return False
     key_reference = key_match.group(2).strip()
     key_name = key_reference.rsplit(".", 1)[-1].strip("'`\"")
-    return key_name == "inv_tx_product_idempotency_unique"
+    return key_name in {
+        "inv_idem_admin_principal_key_unique",
+        "inv_tx_principal_idempotency_unique",
+        "inv_tx_product_idempotency_unique",
+        "stock_count_principal_idem",
+    }
 
 
 def _validate_stock_adjustment_input(
@@ -671,7 +696,12 @@ def _validate_stock_adjustment_input(
     reason,
     quantity,
     actual_stock,
+    verify_stock_units=False,
 ):
+    if not isinstance(verify_stock_units, bool):
+        raise ValidationError(
+            {"verify_stock_units": "Must be a boolean."}
+        )
     if not isinstance(transaction_type, str):
         raise ValidationError(
             {"transaction_type": "Unsupported stock adjustment type."}
@@ -682,6 +712,14 @@ def _validate_stock_adjustment_input(
         )
     if not isinstance(reason, str) or not reason.strip():
         raise ValidationError({"reason": "A reason is required."})
+    if verify_stock_units and transaction_type != InventoryTransactionType.ADMIN_ADJUSTMENT:
+        raise ValidationError(
+            {
+                "verify_stock_units": (
+                    "Stock-unit verification requires ADMIN_ADJUSTMENT."
+                )
+            }
+        )
 
     if transaction_type == InventoryTransactionType.ADMIN_ADJUSTMENT:
         if quantity is not None:
@@ -712,20 +750,195 @@ def _validate_stock_adjustment_input(
         )
 
 
+def _fingerprint_stock_verification_request(payload):
+    return 2, fingerprint_for_stock_verification(payload)
+
+
+def _fingerprint_stock_verification_retry(payload, stored_fingerprint_version):
+    if stored_fingerprint_version != 2:
+        raise IdempotencyConflict(
+            "The idempotency key was already used for a different request."
+        )
+    return fingerprint_for_stock_verification(payload)
+
+
+def _validate_measured_stock_verification(product):
+    configuration = {
+        "measurement_type": product.measurement_type,
+        "base_unit": product.base_unit,
+        "price_per_base_unit": product.price_per_base_unit,
+        "minimum_quantity": product.minimum_quantity,
+        "quantity_step": product.quantity_step,
+        "package_size_quantity": product.package_size_quantity,
+        "package_size_unit": product.package_size_unit,
+        "currency": product.currency,
+    }
+    expected_base_units = {
+        "WEIGHT": "g",
+        "VOLUME": "ml",
+        "COUNT": "pc",
+        "PACKAGE": "pack",
+    }
+    measurement_type = configuration["measurement_type"]
+    price = configuration["price_per_base_unit"]
+    minimum_quantity = configuration["minimum_quantity"]
+    quantity_step = configuration["quantity_step"]
+    if (
+        measurement_type not in expected_base_units
+        or configuration["base_unit"] != expected_base_units[measurement_type]
+        or configuration["currency"] != "INR"
+        or not isinstance(price, Decimal)
+        or not price.is_finite()
+        or price <= 0
+        or isinstance(minimum_quantity, bool)
+        or not isinstance(minimum_quantity, int)
+        or minimum_quantity < 1
+        or isinstance(quantity_step, bool)
+        or not isinstance(quantity_step, int)
+        or quantity_step < 1
+    ):
+        raise ValidationError(
+            {"product": "The product must have a valid measured configuration."}
+        )
+    if measurement_type == "PACKAGE":
+        package_quantity = configuration["package_size_quantity"]
+        if (
+            isinstance(package_quantity, bool)
+            or not isinstance(package_quantity, int)
+            or package_quantity < 1
+            or configuration["package_size_unit"] not in ("g", "ml", "pc")
+        ):
+            raise ValidationError(
+                {"product": "The product package configuration is invalid."}
+            )
+    elif (
+        configuration["package_size_quantity"] is not None
+        or configuration["package_size_unit"] is not None
+    ):
+        raise ValidationError(
+            {"product": "Non-package products cannot have package details."}
+        )
+
+
 def _return_existing_admin_transaction(
     *,
     existing_transaction,
     fingerprint_payload,
 ):
-    incoming_fingerprint = fingerprint_for_retry(
-        payload=fingerprint_payload,
-        stored_fingerprint_version=existing_transaction.fingerprint_version,
-    )
+    if fingerprint_payload.get("verify_stock_units") is True:
+        incoming_fingerprint = _fingerprint_stock_verification_retry(
+            fingerprint_payload,
+            existing_transaction.fingerprint_version,
+        )
+    else:
+        try:
+            incoming_fingerprint = fingerprint_for_retry(
+                payload=fingerprint_payload,
+                stored_fingerprint_version=(
+                    existing_transaction.fingerprint_version
+                ),
+            )
+        except UnsupportedFingerprintVersionError as exc:
+            raise IdempotencyConflict(
+                "The idempotency key was already used for a different request."
+            ) from exc
     if incoming_fingerprint != existing_transaction.request_fingerprint:
         raise IdempotencyConflict(
             "The idempotency key was already used for a different request."
         )
     return existing_transaction
+
+
+def _return_existing_inventory_idempotency_record(
+    *,
+    record,
+    operation_type,
+    fingerprint_payload,
+):
+    if record.status != InventoryIdempotencyRecordStatus.COMPLETE:
+        raise RuntimeError(
+            "An incomplete inventory idempotency reservation was committed."
+        )
+    if record.operation_type != operation_type:
+        raise IdempotencyConflict(
+            "The idempotency key was already used for a different request."
+        )
+
+    if fingerprint_payload.get("verify_stock_units") is True:
+        incoming_fingerprint = _fingerprint_stock_verification_retry(
+            fingerprint_payload,
+            record.fingerprint_version,
+        )
+    else:
+        try:
+            incoming_fingerprint = fingerprint_for_retry(
+                payload=fingerprint_payload,
+                stored_fingerprint_version=record.fingerprint_version,
+            )
+        except (IdempotencyInputError, UnsupportedFingerprintVersionError) as exc:
+            raise IdempotencyConflict(
+                "The idempotency key was already used for a different request."
+            ) from exc
+
+    if incoming_fingerprint != record.request_fingerprint:
+        raise IdempotencyConflict(
+            "The idempotency key was already used for a different request."
+        )
+
+    if operation_type == InventoryIdempotencyOperation.PHYSICAL_COUNT:
+        if record.stock_count_audit is None:
+            raise RuntimeError(
+                "A completed physical-count reservation has no audit result."
+            )
+        return StockCountResult(
+            record.stock_count_audit,
+            record.inventory_transaction,
+        )
+    if record.inventory_transaction is None:
+        raise RuntimeError(
+            "A completed stock adjustment reservation has no ledger result."
+        )
+    return record.inventory_transaction
+
+
+def _reserve_inventory_idempotency_record(
+    *,
+    actor,
+    admin_principal,
+    idempotency_key,
+    operation_type,
+    fingerprint_version,
+    request_fingerprint,
+    fingerprint_payload,
+    product,
+):
+    existing_record = (
+        InventoryIdempotencyRecord.objects.select_for_update()
+        .filter(
+            admin_principal=admin_principal,
+            idempotency_key=idempotency_key,
+        )
+        .first()
+    )
+    if existing_record is not None:
+        return None, _return_existing_inventory_idempotency_record(
+            record=existing_record,
+            operation_type=operation_type,
+            fingerprint_payload=fingerprint_payload,
+        )
+
+    record = InventoryIdempotencyRecord(
+        admin_principal=admin_principal,
+        idempotency_key=idempotency_key,
+        operation_type=operation_type,
+        fingerprint_version=fingerprint_version,
+        request_fingerprint=request_fingerprint,
+        product=product,
+        actor=actor,
+        status=InventoryIdempotencyRecordStatus.RESERVED,
+    )
+    record.save()
+    return record, None
 
 
 @transaction.atomic(durable=True)
@@ -743,42 +956,48 @@ def _adjust_stock_for_admin_atomically(
     verify_stock_units=False,
 ):
     if not isinstance(verify_stock_units, bool):
-        raise ValidationError({"verify_stock_units": "Must be a boolean."})
+        raise ValidationError(
+            {"verify_stock_units": "Must be a boolean."}
+        )
     if verify_stock_units:
-        raise ValidationError({"verify_stock_units": "Stock units can only be verified through the physical stock-count workflow."})
+        raise ValidationError(
+            {
+                "verify_stock_units": (
+                    "Stock units can only be verified through the "
+                    "physical stock-count workflow."
+                )
+            }
+        )
 
     product = Product.objects.select_for_update().get(pk=product_id)
-    existing_transaction = (
-        InventoryTransaction.objects.select_for_update()
-        .filter(
-            product_id=product_id,
-            principal_key=principal_key,
-            idempotency_key=idempotency_key,
-        )
-        .first()
-    )
-    if existing_transaction is not None:
-        return _return_existing_admin_transaction(
-            existing_transaction=existing_transaction,
-            fingerprint_payload=fingerprint_payload,
-        )
-
     fingerprint_version, request_fingerprint = fingerprint_new_request(
         payload=fingerprint_payload
     )
-    previous_stock = product.stock_quantity
+    reservation, replay = _reserve_inventory_idempotency_record(
+        actor=actor,
+        admin_principal=principal_key,
+        idempotency_key=idempotency_key,
+        operation_type=transaction_type,
+        fingerprint_version=fingerprint_version,
+        request_fingerprint=request_fingerprint,
+        fingerprint_payload=fingerprint_payload,
+        product=product,
+    )
+    if replay is not None:
+        return replay
+
     if transaction_type == InventoryTransactionType.STOCK_IN:
         transaction_quantity = quantity
-        new_stock = previous_stock + quantity
+        new_stock = product.stock_quantity + quantity
     elif transaction_type == InventoryTransactionType.STOCK_OUT:
         transaction_quantity = quantity
-        new_stock = previous_stock - quantity
+        new_stock = product.stock_quantity - quantity
         if new_stock < 0:
             raise ValidationError(
                 {"quantity": "Stock cannot be reduced below zero."}
             )
     else:
-        difference = actual_stock - previous_stock
+        difference = actual_stock - product.stock_quantity
         if difference == 0:
             raise ValidationError(
                 {"actual_stock": "Stock is already at the supplied value."}
@@ -786,7 +1005,8 @@ def _adjust_stock_for_admin_atomically(
         transaction_quantity = abs(difference)
         new_stock = actual_stock
 
-    return _apply_stock_change_with_ledger(
+    previous_stock = product.stock_quantity
+    movement = _apply_stock_change_with_ledger(
         product=product,
         expected_previous_stock=previous_stock,
         new_stock=new_stock,
@@ -802,20 +1022,20 @@ def _adjust_stock_for_admin_atomically(
         request_fingerprint=request_fingerprint,
         fingerprint_payload=fingerprint_payload,
     )
+    reservation.complete(inventory_transaction=movement)
+    return movement
 
 
 @transaction.atomic(durable=True)
 def _get_admin_idempotency_race_winner(
     *,
-    product_id,
     principal_key,
     idempotency_key,
 ):
     return (
-        InventoryTransaction.objects.select_for_update()
+        InventoryIdempotencyRecord.objects.select_for_update()
         .filter(
-            product_id=product_id,
-            principal_key=principal_key,
+            admin_principal=principal_key,
             idempotency_key=idempotency_key,
         )
         .first()
@@ -833,11 +1053,28 @@ def adjust_stock_for_admin(
     actual_stock=None,
     verify_stock_units=False,
 ):
+    """Apply an admin stock adjustment using a durable transaction.
+
+    Call outside any enclosing ``transaction.atomic()`` block. The database
+    handling the request must have ``ATOMIC_REQUESTS=False``, and
+    transaction-wide request middleware must not wrap this call. The durable
+    transaction boundary is intentional; do not remove it without redesigning
+    and retesting concurrency and idempotency handling.
+    """
     principal_key = principal_key_for_admin(actor=actor)
     if not isinstance(verify_stock_units, bool):
-        raise ValidationError({"verify_stock_units": "Must be a boolean."})
+        raise ValidationError(
+            {"verify_stock_units": "Must be a boolean."}
+        )
     if verify_stock_units:
-        raise ValidationError({"verify_stock_units": "Stock units can only be verified through the physical stock-count workflow."})
+        raise ValidationError(
+            {
+                "verify_stock_units": (
+                    "Stock units can only be verified through the "
+                    "physical stock-count workflow."
+                )
+            }
+        )
 
     _validate_stock_adjustment_input(
         transaction_type=transaction_type,
@@ -892,14 +1129,210 @@ def adjust_stock_for_admin(
         if not _is_idempotency_unique_violation(integrity_error):
             raise
         winning_transaction = _get_admin_idempotency_race_winner(
-            product_id=product_id,
             principal_key=principal_key,
             idempotency_key=idempotency_key,
         )
         if winning_transaction is None:
             raise
-        return _return_existing_admin_transaction(
-            existing_transaction=winning_transaction,
+        return _return_existing_inventory_idempotency_record(
+            record=winning_transaction,
+            operation_type=transaction_type,
+            fingerprint_payload=fingerprint_payload,
+        )
+
+
+
+
+@transaction.atomic(durable=True)
+def _count_stock_for_admin_atomically(
+    *,
+    product_id,
+    actual_stock,
+    reason,
+    actor,
+    principal_key,
+    idempotency_key,
+    fingerprint_payload,
+    fingerprint_version,
+    request_fingerprint,
+    verify_stock_units,
+):
+    product = Product.objects.select_for_update().get(pk=product_id)
+    reservation, replay = _reserve_inventory_idempotency_record(
+        actor=actor,
+        admin_principal=principal_key,
+        idempotency_key=idempotency_key,
+        operation_type=InventoryIdempotencyOperation.PHYSICAL_COUNT,
+        fingerprint_version=fingerprint_version,
+        request_fingerprint=request_fingerprint,
+        fingerprint_payload=fingerprint_payload,
+        product=product,
+    )
+    if replay is not None:
+        return replay
+
+    has_measurement_configuration = any(
+        getattr(product, field) is not None
+        for field in (
+            "measurement_type",
+            "base_unit",
+            "price_per_base_unit",
+            "minimum_quantity",
+            "quantity_step",
+            "package_size_quantity",
+            "package_size_unit",
+            "currency",
+        )
+    )
+    if verify_stock_units or has_measurement_configuration:
+        _validate_measured_stock_verification(product)
+    if verify_stock_units and product.stock_unit_verified:
+        raise ValidationError(
+            {
+                "stock_unit_verified": (
+                    "Stock units are already verified for this product."
+                )
+            }
+        )
+
+    previous_stock = product.stock_quantity
+    difference = actual_stock - previous_stock
+    audit = StockCountAudit(
+        product=product,
+        actual_stock=actual_stock,
+        previous_stock=previous_stock,
+        difference=difference,
+        actor=actor,
+        reason=reason,
+        verify_stock_units=verify_stock_units,
+        measurement_type=product.measurement_type,
+        base_unit=product.base_unit,
+        price_per_base_unit=product.price_per_base_unit,
+        minimum_quantity=product.minimum_quantity,
+        quantity_step=product.quantity_step,
+        package_size_quantity=product.package_size_quantity,
+        package_size_unit=product.package_size_unit,
+        currency=product.currency,
+        principal_key=principal_key,
+        idempotency_key=idempotency_key,
+        fingerprint_version=fingerprint_version,
+        request_fingerprint=request_fingerprint,
+    )
+    audit.save(using=product._state.db)
+
+    inventory_transaction = None
+    if difference != 0:
+        inventory_transaction = _apply_stock_change_with_ledger(
+            product=product,
+            expected_previous_stock=previous_stock,
+            new_stock=actual_stock,
+            transaction_type=InventoryTransactionType.ADMIN_ADJUSTMENT,
+            quantity=abs(difference),
+            reason=reason,
+            actor=actor,
+            actor_type=InventoryActorType.ADMIN,
+            source=InventorySource.ADMIN_STOCK_ADJUSTMENT,
+            principal_key=principal_key,
+            idempotency_key=idempotency_key,
+            fingerprint_version=fingerprint_version,
+            request_fingerprint=request_fingerprint,
+            fingerprint_payload=fingerprint_payload,
+        )
+
+    if verify_stock_units:
+        product.stock_unit_verified = True
+        product.save(update_fields=("stock_unit_verified",))
+
+    reservation.complete(
+        inventory_transaction=inventory_transaction,
+        stock_count_audit=audit,
+    )
+    return StockCountResult(audit, inventory_transaction)
+
+
+
+
+def count_stock_for_admin(
+    *,
+    product_id,
+    actual_stock,
+    reason,
+    actor,
+    idempotency_token,
+    verify_stock_units=False,
+):
+    """Record an admin physical stock count using a durable transaction.
+
+    Call outside any enclosing ``transaction.atomic()`` block. The database
+    handling the request must have ``ATOMIC_REQUESTS=False``, and
+    transaction-wide request middleware must not wrap this call. The durable
+    transaction boundary is intentional; do not remove it without redesigning
+    and retesting concurrency and idempotency handling.
+    """
+    principal_key = principal_key_for_admin(actor=actor)
+    _validate_stock_adjustment_input(
+        transaction_type=InventoryTransactionType.ADMIN_ADJUSTMENT,
+        reason=reason,
+        quantity=None,
+        actual_stock=actual_stock,
+        verify_stock_units=verify_stock_units,
+    )
+    if (
+        isinstance(product_id, bool)
+        or not isinstance(product_id, int)
+        or product_id <= 0
+    ):
+        raise ValidationError({"product_id": "Must be a positive integer."})
+
+    reason = reason.strip()
+    try:
+        idempotency_key = validate_idempotency_token(idempotency_token)
+    except IdempotencyInputError as exc:
+        raise ValidationError({"idempotency_key": str(exc)}) from exc
+
+    fingerprint_payload = {
+        "product_id": product_id,
+        "transaction_type": InventoryTransactionType.ADMIN_ADJUSTMENT.value,
+        "reason": reason,
+        "actual_stock": actual_stock,
+    }
+    if verify_stock_units:
+        fingerprint_payload["verify_stock_units"] = True
+        fingerprint_version, request_fingerprint = (
+            _fingerprint_stock_verification_request(fingerprint_payload)
+        )
+    else:
+        fingerprint_version, request_fingerprint = fingerprint_new_request(
+            payload=fingerprint_payload
+        )
+
+    try:
+        return _count_stock_for_admin_atomically(
+            product_id=product_id,
+            actual_stock=actual_stock,
+            reason=reason,
+            actor=actor,
+            principal_key=principal_key,
+            idempotency_key=idempotency_key,
+            fingerprint_payload=fingerprint_payload,
+            fingerprint_version=fingerprint_version,
+            request_fingerprint=request_fingerprint,
+            verify_stock_units=verify_stock_units,
+        )
+    except IntegrityError as integrity_error:
+        if not _is_idempotency_unique_violation(integrity_error):
+            raise
+        winning_record = _get_admin_idempotency_race_winner(
+            principal_key=principal_key,
+            idempotency_key=idempotency_key,
+        )
+        if winning_record is None:
+            raise IdempotencyConflict(
+                "The idempotency key was already used for a different request."
+            ) from integrity_error
+        return _return_existing_inventory_idempotency_record(
+            record=winning_record,
+            operation_type=InventoryIdempotencyOperation.PHYSICAL_COUNT,
             fingerprint_payload=fingerprint_payload,
         )
 

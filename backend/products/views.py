@@ -12,8 +12,17 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 
 from .models import Product
-from .serializers import AdminStockAdjustmentSerializer, ProductSerializer
-from .services import IdempotencyConflict, adjust_stock_for_admin, create_product
+from .serializers import (
+    AdminPhysicalStockCountSerializer,
+    AdminStockAdjustmentSerializer,
+    ProductSerializer,
+)
+from .services import (
+    IdempotencyConflict,
+    adjust_stock_for_admin,
+    count_stock_for_admin,
+    create_product,
+)
 
 
 class ActiveProductQuerysetMixin:
@@ -134,3 +143,64 @@ class AdminStockAdjustmentAPIView(APIView):
             },
             status=status.HTTP_200_OK,
         )
+
+
+@method_decorator(csrf_protect, name="dispatch")
+class AdminPhysicalStockCountAPIView(APIView):
+    authentication_classes = (SessionAuthentication,)
+    permission_classes = (IsAuthenticated, CanAdjustProductStock)
+
+    def post(self, request, product_id):
+        product = get_object_or_404(Product, pk=product_id)
+
+        serializer = AdminPhysicalStockCountSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        idempotency_key = request.headers.get("Idempotency-Key")
+        if idempotency_key is None or not idempotency_key.strip():
+            raise serializers.ValidationError(
+                {"Idempotency-Key": ["This header is required."]}
+            )
+
+        try:
+            result = count_stock_for_admin(
+                product_id=product.pk,
+                actor=request.user,
+                idempotency_token=idempotency_key,
+                **serializer.validated_data,
+            )
+        except DjangoValidationError as exc:
+            details = (
+                exc.message_dict
+                if getattr(exc, "error_dict", None) is not None
+                else exc.messages
+            )
+            raise serializers.ValidationError(details) from exc
+        except IdempotencyConflict as exc:
+            return Response(
+                {"idempotency_key": [str(exc)]},
+                status=status.HTTP_409_CONFLICT,
+            )
+        except DjangoPermissionDenied as exc:
+            raise DRFPermissionDenied(str(exc)) from exc
+        except (Http404, Product.DoesNotExist) as exc:
+            raise Http404("Product not found.") from exc
+
+        product.refresh_from_db()
+        audit = result.audit
+        inventory_transaction = result.inventory_transaction
+        return Response(
+            {
+                "product_id": product.pk,
+                "previous_stock": audit.previous_stock,
+                "actual_stock": audit.actual_stock,
+                "difference": audit.difference,
+                "stock_unit_verified": product.stock_unit_verified,
+                "audit_id": audit.pk,
+                "inventory_transaction_id": (
+                    inventory_transaction.pk
+                    if inventory_transaction is not None
+                    else None
+                ),
+            },
+            status=status.HTTP_200_OK,

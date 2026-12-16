@@ -1,6 +1,7 @@
 from django.urls import path
 
 from products.views import (
+    AdminPhysicalStockCountAPIView,
     AdminStockAdjustmentAPIView,
     ProductCreateView,
     ProductDetailView,
@@ -20,6 +21,11 @@ urlpatterns = [
         "admin/<int:product_id>/stock/",
         AdminStockAdjustmentAPIView.as_view(),
         name="admin-stock-adjustment",
+    ),
+    path(
+        "admin/<int:product_id>/stock/count/",
+        AdminPhysicalStockCountAPIView.as_view(),
+        name="admin-stock-count",
     ),
     path(
         "<slug:slug>/",

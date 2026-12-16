@@ -181,6 +181,48 @@ class AdminStockAdjustmentSerializer(serializers.Serializer):
         return attrs
 
 
+class AdminPhysicalStockCountSerializer(serializers.Serializer):
+    actual_stock = serializers.IntegerField(min_value=0)
+    reason = serializers.CharField(
+        allow_blank=False,
+        trim_whitespace=True,
+    )
+    verify_stock_units = serializers.BooleanField(
+        required=False,
+        default=False,
+    )
+
+    def to_internal_value(self, data):
+        if isinstance(data, Mapping):
+            unknown_fields = set(data) - set(self.fields)
+            if unknown_fields:
+                raise serializers.ValidationError(
+                    {
+                        field: ["Unknown field."]
+                        for field in sorted(unknown_fields)
+                    }
+                )
+            if isinstance(data.get("actual_stock"), bool):
+                raise serializers.ValidationError(
+                    {"actual_stock": "Must be an integer."}
+                )
+            if (
+                "verify_stock_units" in data
+                and not isinstance(data["verify_stock_units"], bool)
+            ):
+                raise serializers.ValidationError(
+                    {"verify_stock_units": "Must be a boolean."}
+                )
+
+        return super().to_internal_value(data)
+
+    def validate_reason(self, value):
+        reason = value.strip()
+        if not reason:
+            raise serializers.ValidationError("A reason is required.")
+        return reason
+
+
 class ProductSerializer(StrictModelSerializer):
     category = serializers.PrimaryKeyRelatedField(
         queryset=Category.objects.filter(is_active=True)

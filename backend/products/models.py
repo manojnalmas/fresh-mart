@@ -1,3 +1,5 @@
+import hashlib
+import json
 import re
 from decimal import Decimal
 
@@ -6,7 +8,20 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.validators import MinValueValidator
 from django.db import models, router, transaction
 from django.db.models import F, Q
+from django.db.models.functions import Cast
 from django.db.models.lookups import Exact, GreaterThan, In
+from django.utils import timezone
+
+
+def fingerprint_for_stock_verification(payload):
+    canonical_json = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
 
 
 class Category(models.Model):
@@ -586,8 +601,8 @@ class InventoryTransaction(models.Model):
                 name="inv_tx_idempotency_all_or_none",
             ),
             models.UniqueConstraint(
-                fields=("product", "principal_key", "idempotency_key"),
-                name="inv_tx_product_idempotency_unique",
+                fields=("principal_key", "idempotency_key"),
+                name="inv_tx_principal_idempotency_unique",
             ),
             models.UniqueConstraint(
                 fields=("order", "product", "transaction_type"),
@@ -916,7 +931,29 @@ class InventoryTransaction(models.Model):
             except IdempotencyInputError as exc:
                 errors["request_fingerprint"] = str(exc)
             else:
-                if self.request_fingerprint != expected_fingerprint:
+                fingerprint_matches = (
+                    self.request_fingerprint == expected_fingerprint
+                )
+                if (
+                    not fingerprint_matches
+                    and self.transaction_type
+                    == InventoryTransactionType.ADMIN_ADJUSTMENT
+                    and self.fingerprint_version == 2
+                ):
+                    verification_payload = {
+                        **fingerprint_payload,
+                        "verify_stock_units": True,
+                    }
+                    verification_fingerprint = (
+                        fingerprint_for_stock_verification(
+                            verification_payload
+                        )
+                    )
+                    fingerprint_matches = (
+                        self.request_fingerprint
+                        == verification_fingerprint
+                    )
+                if not fingerprint_matches:
                     errors["request_fingerprint"] = (
                         "Request fingerprint does not match the transaction."
                     )
@@ -1005,5 +1042,739 @@ class InventoryTransaction(models.Model):
         result = super().save(*args, **kwargs)
         return result
 
+
+
+class StockCountAuditQuerySet(models.QuerySet):
+    def bulk_create(self, objs, **kwargs):
+        objs = list(objs)
+        if kwargs.get("update_conflicts"):
+            raise ValidationError(
+                "Stock count audit history cannot be conflict-updated."
+            )
+        if objs:
+            raise ValidationError(
+                "Stock count audits must be created through the controlled "
+                "stock-count operation."
+            )
+        return super().bulk_create(objs, **kwargs)
+
+    def update(self, **kwargs):
+        raise ValidationError("Stock count audit history is append-only.")
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        raise ValidationError("Stock count audit history is append-only.")
+
+    def delete(self):
+        raise ValidationError("Stock count audit history is append-only.")
+
+
+class StockCountAudit(models.Model):
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.PROTECT,
+        related_name="stock_count_audits",
+        editable=False,
+    )
+    actual_stock = models.PositiveIntegerField(
+        validators=[MinValueValidator(0)],
+        editable=False,
+    )
+    previous_stock = models.PositiveIntegerField(
+        validators=[MinValueValidator(0)],
+        editable=False,
+    )
+    difference = models.IntegerField(default=0, editable=False)
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="stock_count_audits",
+        editable=False,
+    )
+    reason = models.TextField(editable=False)
+    verify_stock_units = models.BooleanField(default=False, editable=False)
+    measurement_type = MySQLASCIICharField(
+        max_length=8,
+        choices=ProductMeasurementType.choices,
+        blank=True,
+        null=True,
+        editable=False,
+    )
+    base_unit = MySQLASCIICharField(
+        max_length=4,
+        choices=ProductBaseUnit.choices,
+        blank=True,
+        null=True,
+        editable=False,
+    )
+    price_per_base_unit = models.DecimalField(
+        max_digits=12,
+        decimal_places=4,
+        blank=True,
+        null=True,
+        validators=[MinValueValidator(Decimal("0.0001"))],
+        editable=False,
+    )
+    minimum_quantity = models.PositiveIntegerField(
+        blank=True,
+        null=True,
+        validators=[MinValueValidator(1)],
+        editable=False,
+    )
+    quantity_step = models.PositiveIntegerField(
+        blank=True,
+        null=True,
+        validators=[MinValueValidator(1)],
+        editable=False,
+    )
+    package_size_quantity = models.PositiveIntegerField(
+        blank=True,
+        null=True,
+        validators=[MinValueValidator(1)],
+        editable=False,
+    )
+    package_size_unit = MySQLASCIICharField(
+        max_length=2,
+        choices=ProductPackageSizeUnit.choices,
+        blank=True,
+        null=True,
+        editable=False,
+    )
+    currency = MySQLASCIICharField(
+        max_length=3,
+        choices=ProductCurrency.choices,
+        blank=True,
+        null=True,
+        editable=False,
+    )
+    principal_key = MySQLASCIICharField(
+        max_length=160,
+        editable=False,
+    )
+    idempotency_key = IndexedIdempotencyKeyField(
+        max_length=128,
+        editable=False,
+    )
+    fingerprint_version = models.PositiveSmallIntegerField(
+        validators=[MinValueValidator(1)],
+        editable=False,
+    )
+    request_fingerprint = MySQLASCIICharFieldFixed(
+        max_length=64,
+        editable=False,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    objects = StockCountAuditQuerySet.as_manager()
+
+    class Meta:
+        base_manager_name = "objects"
+        ordering = ("-created_at", "-pk")
+        constraints = [
+            models.UniqueConstraint(
+                fields=("principal_key", "idempotency_key"),
+                name="stock_count_principal_idem",
+            ),
+            models.CheckConstraint(
+                condition=Q(actual_stock__gte=0),
+                name="stock_count_actual_nonnegative",
+            ),
+            models.CheckConstraint(
+                condition=Q(previous_stock__gte=0),
+                name="stock_count_previous_nonnegative",
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    difference=(
+                        Cast(
+                            F("actual_stock"),
+                            output_field=models.BigIntegerField(),
+                        )
+                        - Cast(
+                            F("previous_stock"),
+                            output_field=models.BigIntegerField(),
+                        )
+                    )
+                ),
+                name="stock_count_difference_matches",
+            ),
+            models.CheckConstraint(
+                condition=Q(reason__gt=""),
+                name="stock_count_reason_nonempty",
+            ),
+            models.CheckConstraint(
+                condition=_IDEMPOTENCY_FIELDS_POPULATED,
+                name="stock_count_idem_complete",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=("product", "created_at"),
+                name="stock_count_product_created",
+            ),
+            models.Index(
+                fields=("actor", "created_at"),
+                name="stock_count_actor_created",
+            ),
+        ]
+
+    def __str__(self):
+        return f"Stock count for {self.product} at {self.created_at}"
+
+    def _idempotency_fingerprint_payload(self):
+        payload = {
+            "product_id": self.product_id,
+            "transaction_type": InventoryTransactionType.ADMIN_ADJUSTMENT,
+            "reason": self.reason,
+            "actual_stock": self.actual_stock,
+        }
+        if self.verify_stock_units:
+            payload["verify_stock_units"] = True
+        return payload
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        integer_fields = ("actual_stock", "previous_stock")
+        for field in integer_fields:
+            value = getattr(self, field)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                errors[field] = "Must be a non-negative integer."
+
+        if all(field not in errors for field in integer_fields):
+            self.difference = self.actual_stock - self.previous_stock
+
+        if not isinstance(self.reason, str) or not self.reason.strip():
+            errors["reason"] = "A reason is required."
+        else:
+            self.reason = self.reason.strip()
+
+        if not isinstance(self.verify_stock_units, bool):
+            errors["verify_stock_units"] = "Must be a boolean."
+
+        if self.verify_stock_units:
+            expected_base_units = {
+                ProductMeasurementType.WEIGHT: ProductBaseUnit.GRAM,
+                ProductMeasurementType.VOLUME: ProductBaseUnit.MILLILITRE,
+                ProductMeasurementType.COUNT: ProductBaseUnit.PIECE,
+                ProductMeasurementType.PACKAGE: ProductBaseUnit.PACK,
+            }
+            if (
+                self.measurement_type not in expected_base_units
+                or self.base_unit
+                != expected_base_units.get(self.measurement_type)
+                or self.currency != ProductCurrency.INR
+                or not isinstance(self.price_per_base_unit, Decimal)
+                or not self.price_per_base_unit.is_finite()
+                or self.price_per_base_unit <= 0
+                or isinstance(self.minimum_quantity, bool)
+                or not isinstance(self.minimum_quantity, int)
+                or self.minimum_quantity < 1
+                or isinstance(self.quantity_step, bool)
+                or not isinstance(self.quantity_step, int)
+                or self.quantity_step < 1
+            ):
+                errors["measurement_type"] = (
+                    "Stock-unit verification requires a valid measured "
+                    "configuration snapshot."
+                )
+            if self.measurement_type == ProductMeasurementType.PACKAGE:
+                if (
+                    isinstance(self.package_size_quantity, bool)
+                    or not isinstance(self.package_size_quantity, int)
+                    or self.package_size_quantity < 1
+                    or self.package_size_unit
+                    not in ProductPackageSizeUnit.values
+                ):
+                    errors["package_size_quantity"] = (
+                        "A valid package-size snapshot is required."
+                    )
+            elif (
+                self.package_size_quantity is not None
+                or self.package_size_unit is not None
+            ):
+                errors["package_size_quantity"] = (
+                    "Package-size details are only valid for package products."
+                )
+
+        actor = self.actor
+        try:
+            from .idempotency import (
+                CURRENT_FINGERPRINT_VERSION,
+                IdempotencyInputError,
+                fingerprint_new_request,
+                principal_key_for_admin,
+                validate_idempotency_token,
+            )
+
+            expected_principal_key = principal_key_for_admin(actor=actor)
+        except (IdempotencyInputError, PermissionDenied, AttributeError) as exc:
+            errors["actor"] = str(exc) or "An authorized admin actor is required."
+        else:
+            if self.principal_key != expected_principal_key:
+                errors["principal_key"] = (
+                    "The principal key must identify the authorized admin."
+                )
+
+        if not isinstance(self.idempotency_key, bytes):
+            errors["idempotency_key"] = "The key must be validated ASCII bytes."
+        else:
+            try:
+                token = self.idempotency_key.decode("ascii")
+                if validate_idempotency_token(token) != self.idempotency_key:
+                    errors["idempotency_key"] = "The key is invalid."
+            except (UnicodeDecodeError, IdempotencyInputError) as exc:
+                errors["idempotency_key"] = str(exc)
+
+        if (
+            self.fingerprint_version != CURRENT_FINGERPRINT_VERSION
+            or isinstance(self.fingerprint_version, bool)
+        ):
+            errors["fingerprint_version"] = (
+                "Stock count audits must use the current fingerprint version."
+            )
+        elif not errors and self.reason and self.product_id is not None:
+            payload = self._idempotency_fingerprint_payload()
+            if self.verify_stock_units:
+                expected_fingerprint = fingerprint_for_stock_verification(
+                    payload
+                )
+            else:
+                _, expected_fingerprint = fingerprint_new_request(
+                    payload=payload
+                )
+            if self.request_fingerprint != expected_fingerprint:
+                errors["request_fingerprint"] = (
+                    "The fingerprint does not match the stock count request."
+                )
+
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding or self.pk is not None:
+            raise ValidationError("Stock count audit history is append-only.")
+        if kwargs.get("force_update") or kwargs.get("update_fields") is not None:
+            raise ValidationError("Stock count audit history is append-only.")
+
+        using = (
+            kwargs.get("using")
+            or self._state.db
+            or router.db_for_write(type(self), instance=self)
+        )
+        kwargs["using"] = using
+        if not transaction.get_connection(using).in_atomic_block:
+            raise ValidationError(
+                "Stock count audits must be created in the stock-count "
+                "transaction."
+            )
+
+        try:
+            product = (
+                Product.objects.using(using)
+                .select_for_update()
+                .get(pk=self.product_id)
+            )
+        except Product.DoesNotExist as exc:
+            raise ValidationError(
+                {"product": "A saved product is required."}
+            ) from exc
+
+        if product.stock_quantity != self.previous_stock:
+            raise ValidationError(
+                {
+                    "previous_stock": (
+                        "The recorded stock changed before this count audit."
+                    )
+                }
+            )
+
+        snapshot_fields = (
+            "measurement_type",
+            "base_unit",
+            "price_per_base_unit",
+            "minimum_quantity",
+            "quantity_step",
+            "package_size_quantity",
+            "package_size_unit",
+            "currency",
+        )
+        mismatched_snapshot_fields = [
+            field
+            for field in snapshot_fields
+            if getattr(self, field) != getattr(product, field)
+        ]
+        if mismatched_snapshot_fields:
+            raise ValidationError(
+                {
+                    field: (
+                        "The snapshot must match the product configuration "
+                        "at count time."
+                    )
+                    for field in mismatched_snapshot_fields
+                }
+            )
+
+        self.difference = self.actual_stock - self.previous_stock
+        self.full_clean()
+        kwargs["force_insert"] = True
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Stock count audit history is append-only.")
+
+
+class InventoryIdempotencyOperation(models.TextChoices):
+    STOCK_IN = InventoryTransactionType.STOCK_IN, "Stock in"
+    STOCK_OUT = InventoryTransactionType.STOCK_OUT, "Stock out"
+    ADMIN_ADJUSTMENT = InventoryTransactionType.ADMIN_ADJUSTMENT, "Admin adjustment"
+    PHYSICAL_COUNT = "PHYSICAL_COUNT", "Physical count"
+
+
+class InventoryIdempotencyRecordStatus(models.TextChoices):
+    RESERVED = "RESERVED", "Reserved"
+    COMPLETE = "COMPLETE", "Complete"
+
+
+class InventoryIdempotencyRecordQuerySet(models.QuerySet):
+    def bulk_create(self, objs, **kwargs):
+        raise ValidationError(
+            "Inventory idempotency records must use the controlled operation."
+        )
+
+    def update(self, **kwargs):
+        raise ValidationError("Inventory idempotency records are immutable.")
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        raise ValidationError("Inventory idempotency records are immutable.")
+
+    def delete(self):
+        raise ValidationError("Inventory idempotency records are immutable.")
+
+
+class InventoryIdempotencyRecord(models.Model):
+    admin_principal = MySQLASCIICharField(
+        max_length=160,
+        editable=False,
+    )
+    idempotency_key = IndexedIdempotencyKeyField(
+        max_length=128,
+        editable=False,
+    )
+    operation_type = MySQLASCIICharField(
+        max_length=20,
+        choices=InventoryIdempotencyOperation.choices,
+        editable=False,
+    )
+    fingerprint_version = models.PositiveSmallIntegerField(
+        validators=[MinValueValidator(1)],
+        editable=False,
+    )
+    request_fingerprint = MySQLASCIICharFieldFixed(
+        max_length=64,
+        editable=False,
+    )
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.PROTECT,
+        related_name="inventory_idempotency_records",
+        editable=False,
+    )
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="inventory_idempotency_records",
+        editable=False,
+    )
+    inventory_transaction = models.OneToOneField(
+        InventoryTransaction,
+        on_delete=models.PROTECT,
+        related_name="idempotency_record",
+        null=True,
+        blank=True,
+        editable=False,
+    )
+    stock_count_audit = models.OneToOneField(
+        StockCountAudit,
+        on_delete=models.PROTECT,
+        related_name="idempotency_record",
+        null=True,
+        blank=True,
+        editable=False,
+    )
+    status = MySQLASCIICharField(
+        max_length=10,
+        choices=InventoryIdempotencyRecordStatus.choices,
+        default=InventoryIdempotencyRecordStatus.RESERVED,
+        editable=False,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    completed_at = models.DateTimeField(null=True, blank=True, editable=False)
+
+    objects = InventoryIdempotencyRecordQuerySet.as_manager()
+
+    class Meta:
+        base_manager_name = "objects"
+        ordering = ("-created_at", "-pk")
+        constraints = [
+            models.UniqueConstraint(
+                fields=("admin_principal", "idempotency_key"),
+                name="inv_idem_admin_principal_key_unique",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(
+                        admin_principal__isnull=False,
+                        admin_principal__gt="",
+                        idempotency_key__isnull=False,
+                        fingerprint_version__isnull=False,
+                        fingerprint_version__gte=1,
+                        request_fingerprint__isnull=False,
+                        request_fingerprint__gt="",
+                    )
+                    & octet_length_gt_zero("idempotency_key")
+                ),
+                name="inv_idem_registry_fields_complete",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(
+                        status=InventoryIdempotencyRecordStatus.RESERVED,
+                        completed_at__isnull=True,
+                        inventory_transaction__isnull=True,
+                        stock_count_audit__isnull=True,
+                    )
+                    | (
+                        Q(
+                            status=InventoryIdempotencyRecordStatus.COMPLETE,
+                            completed_at__isnull=False,
+                        )
+                        & (
+                            Q(
+                                operation_type=(
+                                    InventoryIdempotencyOperation.PHYSICAL_COUNT
+                                ),
+                                stock_count_audit__isnull=False,
+                            )
+                            | Q(
+                                operation_type__in=(
+                                    InventoryIdempotencyOperation.STOCK_IN,
+                                    InventoryIdempotencyOperation.STOCK_OUT,
+                                    InventoryIdempotencyOperation.ADMIN_ADJUSTMENT,
+                                ),
+                                inventory_transaction__isnull=False,
+                                stock_count_audit__isnull=True,
+                            )
+                        )
+                    )
+                ),
+                name="inv_idem_registry_state_result",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if (
+            not isinstance(self.request_fingerprint, str)
+            or re.fullmatch(r"[0-9a-f]{64}", self.request_fingerprint) is None
+        ):
+            errors["request_fingerprint"] = (
+                "Request fingerprint must contain exactly 64 lowercase "
+                "hexadecimal characters."
+            )
+        if (
+            isinstance(self.fingerprint_version, bool)
+            or not isinstance(self.fingerprint_version, int)
+            or self.fingerprint_version < 1
+        ):
+            errors["fingerprint_version"] = (
+                "Fingerprint version must be a positive integer."
+            )
+        if self.operation_type not in InventoryIdempotencyOperation.values:
+            errors["operation_type"] = "Unsupported inventory operation."
+        if self.status not in InventoryIdempotencyRecordStatus.values:
+            errors["status"] = "Unsupported idempotency record state."
+
+        try:
+            from .idempotency import (
+                IdempotencyInputError,
+                principal_key_for_admin,
+                validate_idempotency_token,
+            )
+
+            expected_principal = principal_key_for_admin(actor=self.actor)
+        except (IdempotencyInputError, PermissionDenied, AttributeError) as exc:
+            errors["actor"] = str(exc) or "An authorized admin actor is required."
+        else:
+            if self.admin_principal != expected_principal:
+                errors["admin_principal"] = (
+                    "The principal must identify the authorized admin."
+                )
+
+        if not isinstance(self.idempotency_key, bytes):
+            errors["idempotency_key"] = "The key must be validated ASCII bytes."
+        else:
+            try:
+                token = self.idempotency_key.decode("ascii")
+                if validate_idempotency_token(token) != self.idempotency_key:
+                    errors["idempotency_key"] = "The key is invalid."
+            except (UnicodeDecodeError, IdempotencyInputError) as exc:
+                errors["idempotency_key"] = str(exc)
+
+        if self.status == InventoryIdempotencyRecordStatus.RESERVED:
+            if (
+                self.completed_at is not None
+                or self.inventory_transaction_id is not None
+                or self.stock_count_audit_id is not None
+            ):
+                errors["status"] = "A reserved record cannot have a result."
+        elif self.status == InventoryIdempotencyRecordStatus.COMPLETE:
+            if self.completed_at is None:
+                errors["completed_at"] = (
+                    "A completed record requires a completion timestamp."
+                )
+            if self.operation_type == InventoryIdempotencyOperation.PHYSICAL_COUNT:
+                if self.stock_count_audit_id is None:
+                    errors["stock_count_audit"] = (
+                        "A physical count result requires its audit record."
+                    )
+            elif (
+                self.inventory_transaction_id is None
+                or self.stock_count_audit_id is not None
+            ):
+                errors["inventory_transaction"] = (
+                    "A stock adjustment result requires its ledger movement."
+                )
+
+        if self.inventory_transaction_id is not None:
+            movement = self.inventory_transaction
+            expected_type = (
+                InventoryTransactionType.ADMIN_ADJUSTMENT
+                if self.operation_type == InventoryIdempotencyOperation.PHYSICAL_COUNT
+                else self.operation_type
+            )
+            if (
+                movement.product_id != self.product_id
+                or movement.actor_id != self.actor_id
+                or movement.principal_key != self.admin_principal
+                or movement.idempotency_key != self.idempotency_key
+                or movement.fingerprint_version != self.fingerprint_version
+                or movement.request_fingerprint != self.request_fingerprint
+                or movement.transaction_type != expected_type
+                or movement.source != InventorySource.ADMIN_STOCK_ADJUSTMENT
+            ):
+                errors["inventory_transaction"] = (
+                    "The ledger movement does not match the idempotency record."
+                )
+
+        if self.stock_count_audit_id is not None:
+            audit = self.stock_count_audit
+            if (
+                self.operation_type != InventoryIdempotencyOperation.PHYSICAL_COUNT
+                or audit.product_id != self.product_id
+                or audit.actor_id != self.actor_id
+                or audit.principal_key != self.admin_principal
+                or audit.idempotency_key != self.idempotency_key
+                or audit.fingerprint_version != self.fingerprint_version
+                or audit.request_fingerprint != self.request_fingerprint
+            ):
+                errors["stock_count_audit"] = (
+                    "The stock-count audit does not match the idempotency record."
+                )
+            elif self.inventory_transaction_id is not None:
+                movement = self.inventory_transaction
+                if (
+                    audit.difference == 0
+                    or movement.previous_stock != audit.previous_stock
+                    or movement.new_stock != audit.actual_stock
+                    or movement.quantity != abs(audit.difference)
+                    or movement.reason != audit.reason
+                ):
+                    errors["inventory_transaction"] = (
+                        "The count movement does not match its audit."
+                    )
+            elif audit.difference != 0:
+                errors["inventory_transaction"] = (
+                    "A nonzero physical count requires its ledger movement."
+                )
+
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        using = (
+            kwargs.get("using")
+            or self._state.db
+            or router.db_for_write(type(self), instance=self)
+        )
+        kwargs["using"] = using
+        if not transaction.get_connection(using).in_atomic_block:
+            raise ValidationError(
+                "Inventory idempotency records must be created or completed "
+                "inside the inventory operation transaction."
+            )
+
+        if self._state.adding:
+            if (
+                self.status != InventoryIdempotencyRecordStatus.RESERVED
+                or self.completed_at is not None
+                or self.inventory_transaction_id is not None
+                or self.stock_count_audit_id is not None
+            ):
+                raise ValidationError(
+                    "New inventory idempotency records must be reserved."
+                )
+            self.full_clean()
+            kwargs["force_insert"] = True
+            return super().save(*args, **kwargs)
+
+        if not getattr(self, "_completing_reservation", False):
+            raise ValidationError("Inventory idempotency records are immutable.")
+        stored_record = type(self).objects.using(using).get(pk=self.pk)
+        immutable_fields = (
+            "admin_principal",
+            "idempotency_key",
+            "operation_type",
+            "fingerprint_version",
+            "request_fingerprint",
+            "product_id",
+            "actor_id",
+            "created_at",
+        )
+        if (
+            stored_record.status != InventoryIdempotencyRecordStatus.RESERVED
+            or any(
+                getattr(stored_record, field) != getattr(self, field)
+                for field in immutable_fields
+            )
+            or self.status != InventoryIdempotencyRecordStatus.COMPLETE
+        ):
+            raise ValidationError(
+                "Only a reserved record can be completed once."
+            )
+        self.full_clean()
+        kwargs["update_fields"] = (
+            "inventory_transaction",
+            "stock_count_audit",
+            "status",
+            "completed_at",
+        )
+        try:
+            return super().save(*args, **kwargs)
+        finally:
+            self._completing_reservation = False
+
+    def complete(self, *, inventory_transaction=None, stock_count_audit=None):
+        if self.status != InventoryIdempotencyRecordStatus.RESERVED:
+            raise ValidationError("Only a reserved record can be completed.")
+        self.inventory_transaction = inventory_transaction
+        self.stock_count_audit = stock_count_audit
+        self.status = InventoryIdempotencyRecordStatus.COMPLETE
+        self.completed_at = timezone.now()
+        self._completing_reservation = True
+        return self.save()
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Inventory idempotency records are immutable.")
     def delete(self, *args, **kwargs):
         raise ValidationError("Inventory transaction history is append-only.")
