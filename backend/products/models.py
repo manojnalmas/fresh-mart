@@ -1,4 +1,5 @@
 import re
+from decimal import Decimal
 
 from django.conf import settings
 from django.core.exceptions import PermissionDenied, ValidationError
@@ -62,6 +63,44 @@ class ProductQuerySet(models.QuerySet):
             )
         return super().bulk_update(objs, fields, batch_size=batch_size)
 
+class ProductMeasurementType(models.TextChoices):
+    WEIGHT = "WEIGHT", "Weight"
+    VOLUME = "VOLUME", "Volume"
+    COUNT = "COUNT", "Count"
+    PACKAGE = "PACKAGE", "Package"
+
+
+class ProductBaseUnit(models.TextChoices):
+    GRAM = "g", "Gram"
+    MILLILITRE = "ml", "Millilitre"
+    PIECE = "pc", "Piece"
+    PACK = "pack", "Pack"
+
+
+class ProductPackageSizeUnit(models.TextChoices):
+    GRAM = "g", "Gram"
+    MILLILITRE = "ml", "Millilitre"
+    PIECE = "pc", "Piece"
+
+
+class ProductCurrency(models.TextChoices):
+    INR = "INR", "Indian rupee"
+
+
+class MySQLBinary(models.Func):
+    output_field = models.CharField(max_length=64)
+
+    def as_sql(self, compiler, connection, **extra_context):
+        sql, params = compiler.compile(self.source_expressions[0])
+        if connection.vendor == "mysql":
+            return f"CAST({sql} AS BINARY)", params
+        return sql, params
+
+
+def mysql_binary_in(field_name, values):
+    return In(MySQLBinary(F(field_name)), tuple(values))
+
+
 class Product(models.Model):
     name = models.CharField(max_length=255)
     slug = models.SlugField(max_length=255, unique=True)
@@ -83,6 +122,52 @@ class Product(models.Model):
         blank=True,
         null=True,
         validators=[MinValueValidator(0.01)],
+    )
+    measurement_type = models.CharField(
+        max_length=8,
+        choices=ProductMeasurementType.choices,
+        blank=True,
+        null=True,
+    )
+    base_unit = models.CharField(
+        max_length=4,
+        choices=ProductBaseUnit.choices,
+        blank=True,
+        null=True,
+    )
+    price_per_base_unit = models.DecimalField(
+        max_digits=12,
+        decimal_places=4,
+        blank=True,
+        null=True,
+        validators=[MinValueValidator(Decimal("0.0001"))],
+    )
+    minimum_quantity = models.PositiveIntegerField(
+        blank=True,
+        null=True,
+        validators=[MinValueValidator(1)],
+    )
+    quantity_step = models.PositiveIntegerField(
+        blank=True,
+        null=True,
+        validators=[MinValueValidator(1)],
+    )
+    package_size_quantity = models.PositiveIntegerField(
+        blank=True,
+        null=True,
+        validators=[MinValueValidator(1)],
+    )
+    package_size_unit = models.CharField(
+        max_length=2,
+        choices=ProductPackageSizeUnit.choices,
+        blank=True,
+        null=True,
+    )
+    currency = models.CharField(
+        max_length=3,
+        choices=ProductCurrency.choices,
+        blank=True,
+        null=True,
     )
     stock_quantity = models.PositiveIntegerField(
         default=0,
@@ -115,6 +200,93 @@ class Product(models.Model):
                 condition=Q(original_price__isnull=True)
                 | Q(original_price__gte=F("price")),
                 name="products_original_price_gte_price",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(
+                        ("measurement_type__isnull", True),
+                        ("base_unit__isnull", True),
+                        ("price_per_base_unit__isnull", True),
+                        ("minimum_quantity__isnull", True),
+                        ("quantity_step__isnull", True),
+                        ("package_size_quantity__isnull", True),
+                        ("package_size_unit__isnull", True),
+                        ("currency__isnull", True),
+                    )
+                    | (
+                        Q(
+                            ("measurement_type__isnull", False),
+                            ("base_unit__isnull", False),
+                            ("price_per_base_unit__isnull", False),
+                            ("price_per_base_unit__gt", Decimal("0")),
+                            ("minimum_quantity__isnull", False),
+                            ("minimum_quantity__gt", 0),
+                            ("quantity_step__isnull", False),
+                            ("quantity_step__gt", 0),
+                            ("package_size_quantity__isnull", True),
+                            ("package_size_unit__isnull", True),
+                            ("currency__isnull", False),
+                        )
+                        & mysql_binary_in("measurement_type", ("WEIGHT",))
+                        & mysql_binary_in("base_unit", ("g",))
+                        & mysql_binary_in("currency", ("INR",))
+                        | Q(
+                            ("measurement_type__isnull", False),
+                            ("base_unit__isnull", False),
+                            ("price_per_base_unit__isnull", False),
+                            ("price_per_base_unit__gt", Decimal("0")),
+                            ("minimum_quantity__isnull", False),
+                            ("minimum_quantity__gt", 0),
+                            ("quantity_step__isnull", False),
+                            ("quantity_step__gt", 0),
+                            ("package_size_quantity__isnull", True),
+                            ("package_size_unit__isnull", True),
+                            ("currency__isnull", False),
+                        )
+                        & mysql_binary_in("measurement_type", ("VOLUME",))
+                        & mysql_binary_in("base_unit", ("ml",))
+                        & mysql_binary_in("currency", ("INR",))
+                        | Q(
+                            ("measurement_type__isnull", False),
+                            ("base_unit__isnull", False),
+                            ("price_per_base_unit__isnull", False),
+                            ("price_per_base_unit__gt", Decimal("0")),
+                            ("minimum_quantity__isnull", False),
+                            ("minimum_quantity__gt", 0),
+                            ("quantity_step__isnull", False),
+                            ("quantity_step__gt", 0),
+                            ("package_size_quantity__isnull", True),
+                            ("package_size_unit__isnull", True),
+                            ("currency__isnull", False),
+                        )
+                        & mysql_binary_in("measurement_type", ("COUNT",))
+                        & mysql_binary_in("base_unit", ("pc",))
+                        & mysql_binary_in("currency", ("INR",))
+                        | Q(
+                            ("measurement_type__isnull", False),
+                            ("base_unit__isnull", False),
+                            ("price_per_base_unit__isnull", False),
+                            ("price_per_base_unit__gt", Decimal("0")),
+                            ("minimum_quantity__isnull", False),
+                            ("minimum_quantity__gt", 0),
+                            ("quantity_step__isnull", False),
+                            ("quantity_step__gt", 0),
+                            ("package_size_quantity__isnull", False),
+                            ("package_size_quantity__gt", 0),
+                            ("package_size_unit__isnull", False),
+                            ("package_size_unit__in", ("g", "ml", "pc")),
+                            ("currency__isnull", False),
+                        )
+                        & mysql_binary_in("measurement_type", ("PACKAGE",))
+                        & mysql_binary_in("base_unit", ("pack",))
+                        & mysql_binary_in(
+                            "package_size_unit",
+                            ("g", "ml", "pc"),
+                        )
+                        & mysql_binary_in("currency", ("INR",))
+                    )
+                ),
+                name="products_measurement_config_valid",
             ),
             models.CheckConstraint(
                 condition=Q(stock_quantity__gte=0),
@@ -252,18 +424,7 @@ class MySQLASCIICharFieldFixed(models.CharField):
         return super().db_type(connection)
 
 
-class MySQLBinary(models.Func):
-    output_field = models.CharField(max_length=64)
 
-    def as_sql(self, compiler, connection, **extra_context):
-        sql, params = compiler.compile(self.source_expressions[0])
-        if connection.vendor == "mysql":
-            return f"CAST({sql} AS BINARY)", params
-        return sql, params
-
-
-def mysql_binary_in(field_name, values):
-    return In(MySQLBinary(F(field_name)), tuple(values))
 
 
 def mysql_binary_equal(field_name, other_field_name):

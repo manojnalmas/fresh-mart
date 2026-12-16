@@ -3,7 +3,39 @@ from decimal import Decimal
 
 from rest_framework import serializers
 
-from .models import Category, Product
+from .models import (
+    Category,
+    Product,
+    ProductBaseUnit,
+    ProductCurrency,
+    ProductMeasurementType,
+    ProductPackageSizeUnit,
+)
+
+_PRODUCT_MEASUREMENT_FIELDS = (
+    "measurement_type",
+    "base_unit",
+    "price_per_base_unit",
+    "minimum_quantity",
+    "quantity_step",
+    "package_size_quantity",
+    "package_size_unit",
+)
+_REQUIRED_PRODUCT_MEASUREMENT_FIELDS = (
+    "measurement_type",
+    "base_unit",
+    "price_per_base_unit",
+    "minimum_quantity",
+    "quantity_step",
+)
+_PRODUCT_MEASUREMENT_BASE_UNITS = {
+    ProductMeasurementType.WEIGHT: ProductBaseUnit.GRAM,
+    ProductMeasurementType.VOLUME: ProductBaseUnit.MILLILITRE,
+    ProductMeasurementType.COUNT: ProductBaseUnit.PIECE,
+    ProductMeasurementType.PACKAGE: ProductBaseUnit.PACK,
+}
+
+
 
 
 class StrictModelSerializer(serializers.ModelSerializer):
@@ -79,6 +111,12 @@ class ProductSerializer(StrictModelSerializer):
         required=False,
     )
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.instance is None:
+            for field_name in _PRODUCT_MEASUREMENT_FIELDS:
+                self.fields[field_name].read_only = False
+
     class Meta:
         model = Product
         fields = (
@@ -92,6 +130,14 @@ class ProductSerializer(StrictModelSerializer):
             "category_slug",
             "price",
             "original_price",
+            "measurement_type",
+            "base_unit",
+            "price_per_base_unit",
+            "minimum_quantity",
+            "quantity_step",
+            "package_size_quantity",
+            "package_size_unit",
+            "currency",
             "stock_quantity",
             "initial_stock",
             "low_stock_threshold",
@@ -104,6 +150,14 @@ class ProductSerializer(StrictModelSerializer):
             "id",
             "category_name",
             "category_slug",
+            "measurement_type",
+            "base_unit",
+            "price_per_base_unit",
+            "minimum_quantity",
+            "quantity_step",
+            "package_size_quantity",
+            "package_size_unit",
+            "currency",
             "stock_quantity",
             "created_at",
             "updated_at",
@@ -140,4 +194,92 @@ class ProductSerializer(StrictModelSerializer):
                     )
                 }
             )
+        if self.instance is None:
+            has_measurement_data = any(
+                attrs.get(field_name) is not None
+                for field_name in _PRODUCT_MEASUREMENT_FIELDS
+            )
+            if attrs.get("is_active", True) or has_measurement_data:
+                errors = {}
+                for field_name in _REQUIRED_PRODUCT_MEASUREMENT_FIELDS:
+                    value = attrs.get(field_name)
+                    if value is None or value == "":
+                        errors[field_name] = [
+                            "This field is required for a sellable product."
+                        ]
+
+                measurement_type = attrs.get("measurement_type")
+                base_unit = attrs.get("base_unit")
+                if (
+                    measurement_type not in (None, "")
+                    and measurement_type not in _PRODUCT_MEASUREMENT_BASE_UNITS
+                ):
+                    errors["measurement_type"] = [
+                        "Select a valid measurement type."
+                    ]
+                expected_base_unit = _PRODUCT_MEASUREMENT_BASE_UNITS.get(
+                    measurement_type
+                )
+                if (
+                    expected_base_unit is not None
+                    and base_unit not in (None, "")
+                    and base_unit != expected_base_unit
+                ):
+                    errors["base_unit"] = [
+                        "The base unit does not match the measurement type."
+                    ]
+
+                price_per_base_unit = attrs.get("price_per_base_unit")
+                if (
+                    price_per_base_unit is not None
+                    and (
+                        not price_per_base_unit.is_finite()
+                        or price_per_base_unit <= 0
+                    )
+                ):
+                    errors["price_per_base_unit"] = [
+                        "Must be a finite positive amount."
+                    ]
+
+                for field_name in (
+                    "minimum_quantity",
+                    "quantity_step",
+                    "package_size_quantity",
+                ):
+                    value = attrs.get(field_name)
+                    if value is not None and (
+                        isinstance(value, bool)
+                        or not isinstance(value, int)
+                        or value < 1
+                    ):
+                        errors[field_name] = [
+                            "Must be a positive integer."
+                        ]
+
+                package_size_quantity = attrs.get("package_size_quantity")
+                package_size_unit = attrs.get("package_size_unit")
+                if measurement_type == ProductMeasurementType.PACKAGE:
+                    if package_size_quantity is None:
+                        errors["package_size_quantity"] = [
+                            "This field is required for package products."
+                        ]
+                    if package_size_unit in (None, ""):
+                        errors["package_size_unit"] = [
+                            "This field is required for package products."
+                        ]
+                    elif package_size_unit not in ProductPackageSizeUnit.values:
+                        errors["package_size_unit"] = [
+                            "Select a valid package-size unit."
+                        ]
+                elif (
+                    package_size_quantity is not None
+                    or package_size_unit is not None
+                ):
+                    errors["package_size_quantity"] = [
+                        "Package details are only valid for package products."
+                    ]
+
+                if errors:
+                    raise serializers.ValidationError(errors)
+                attrs["currency"] = ProductCurrency.INR
         return attrs

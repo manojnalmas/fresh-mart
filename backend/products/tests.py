@@ -1,8 +1,10 @@
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+from importlib import import_module
 from io import StringIO
 from threading import Barrier
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import AnonymousUser, Permission
@@ -10,6 +12,9 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import close_old_connections, connection, connections, transaction
+from django.db.migrations.exceptions import IrreversibleError
+from django.db.migrations.executor import MigrationExecutor
+from django.db.models import QuerySet
 from django.db.models.signals import post_save
 from django.http import Http404
 from django.test import SimpleTestCase, TestCase, TransactionTestCase
@@ -50,6 +55,317 @@ from .services import (
 )
 from .views import ProductCreateView, ProductDetailView, ProductListView
 
+
+class ProductMeasurementConfigurationMigrationTests(TransactionTestCase):
+    reset_sequences = True
+
+    def setUp(self):
+        self.alias = connection.alias
+        executor = MigrationExecutor(connection)
+        self.historical_apps = executor.loader.project_state(
+            [("products", "0003_product_measurement_foundation")]
+        ).apps
+        self.Product = self.historical_apps.get_model("products", "Product")
+        self.Category = self.historical_apps.get_model(
+            "products",
+            "Category",
+        )
+        self.migration = import_module(
+            "products.migrations.0004_configure_product_measurements"
+        )
+        self.operation = self.migration.Migration.operations[0]
+        self.schema_editor = SimpleNamespace(
+            connection=connections[self.alias],
+        )
+        self.categories = {}
+
+    def create_product(
+        self,
+        product_configuration,
+        *,
+        measurement_configuration=None,
+        identity_overrides=None,
+    ):
+        category_name = product_configuration["category"]
+        if category_name not in self.categories:
+            category_slug = category_name.lower().replace(" ", "-")
+            self.categories[category_name] = (
+                self.Category.objects.using(self.alias).create(
+                    name=category_name,
+                    slug=category_slug,
+                )
+            )
+
+        identity = {
+            "sku": product_configuration["sku"],
+            "slug": product_configuration["slug"],
+            "name": product_configuration["name"],
+        }
+        identity.update(identity_overrides or {})
+        measurement_configuration = measurement_configuration or {
+            field: None
+            for field in self.migration.CONFIGURATION_FIELDS
+        }
+        return Product.objects.using(self.alias).create(
+            **identity,
+            category_id=self.categories[category_name].pk,
+            price=Decimal("1.00"),
+            **measurement_configuration,
+        )
+
+    def create_expected_products(
+        self,
+        *,
+        missing_sku=None,
+        configured_skus=(),
+        configuration_overrides=None,
+        identity_overrides=None,
+    ):
+        products = []
+        for product_configuration in self.migration.PRODUCT_CONFIGURATIONS:
+            if product_configuration["sku"] == missing_sku:
+                continue
+
+            sku = product_configuration["sku"]
+            measurement_configuration = None
+            if sku in configured_skus:
+                measurement_configuration = {
+                    field: product_configuration[field]
+                    for field in self.migration.CONFIGURATION_FIELDS
+                }
+            if configuration_overrides and sku in configuration_overrides:
+                measurement_configuration = {
+                    **(
+                        measurement_configuration
+                        or {
+                            field: None
+                            for field in self.migration.CONFIGURATION_FIELDS
+                        }
+                    ),
+                    **configuration_overrides[sku],
+                }
+
+            products.append(
+                self.create_product(
+                    product_configuration,
+                    measurement_configuration=measurement_configuration,
+                    identity_overrides=(identity_overrides or {}).get(sku),
+                )
+            )
+        return products
+
+    def run_migration_operation(self):
+        with transaction.atomic(using=self.alias):
+            self.operation.code(
+                self.historical_apps,
+                self.schema_editor,
+            )
+
+    def configuration_snapshot(self):
+        return list(
+            self.Product.objects.using(self.alias)
+            .order_by("pk")
+            .values_list(
+                *(
+                    field.attname
+                    for field in self.Product._meta.concrete_fields
+                )
+            )
+        )
+
+    def test_empty_product_table_is_noop(self):
+        self.run_migration_operation()
+        self.assertFalse(
+            self.Product.objects.using(self.alias).exists()
+        )
+
+    def test_configures_all_24_expected_products(self):
+        self.create_expected_products()
+
+        self.run_migration_operation()
+
+        products_by_sku = {
+            product.sku: product
+            for product in self.Product.objects.using(self.alias).all()
+        }
+        self.assertEqual(
+            set(products_by_sku),
+            {
+                entry["sku"]
+                for entry in self.migration.PRODUCT_CONFIGURATIONS
+            },
+        )
+        for product_configuration in self.migration.PRODUCT_CONFIGURATIONS:
+            product = products_by_sku[product_configuration["sku"]]
+            self.assertEqual(
+                tuple(
+                    getattr(product, field)
+                    for field in self.migration.CONFIGURATION_FIELDS
+                ),
+                tuple(
+                    product_configuration[field]
+                    for field in self.migration.CONFIGURATION_FIELDS
+                ),
+            )
+
+    def test_already_matching_configurations_are_accepted(self):
+        self.create_expected_products(
+            configured_skus={
+                entry["sku"]
+                for entry in self.migration.PRODUCT_CONFIGURATIONS
+            }
+        )
+        before = self.configuration_snapshot()
+
+        with patch.object(QuerySet, "bulk_update", autospec=True) as update:
+            self.run_migration_operation()
+
+        update.assert_not_called()
+        self.assertEqual(self.configuration_snapshot(), before)
+
+    def test_missing_expected_product_is_rejected(self):
+        missing_sku = self.migration.PRODUCT_CONFIGURATIONS[-1]["sku"]
+        self.create_expected_products(missing_sku=missing_sku)
+        before = self.configuration_snapshot()
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "Expected exactly 24 candidate products",
+        ):
+            self.run_migration_operation()
+
+        self.assertEqual(self.configuration_snapshot(), before)
+
+    def test_extra_matching_candidate_is_rejected(self):
+        self.create_expected_products()
+        expected = self.migration.PRODUCT_CONFIGURATIONS[0]
+        self.create_product(
+            {
+                **expected,
+                "sku": "EXTRA-MATCHING-CANDIDATE",
+                "slug": "extra-matching-candidate",
+            }
+        )
+        before = self.configuration_snapshot()
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "Expected exactly 24 candidate products",
+        ):
+            self.run_migration_operation()
+
+        self.assertEqual(self.configuration_snapshot(), before)
+
+    def test_partial_configuration_is_rejected(self):
+        products = self.create_expected_products()
+        candidates = list(
+            self.Product.objects.using(self.alias)
+            .all()
+            .select_related("category")
+        )
+        partial_product = next(
+            product
+            for product in candidates
+            if product.sku == products[0].sku
+        )
+        partial_product.measurement_type = "WEIGHT"
+        before = self.configuration_snapshot()
+
+        with patch.object(
+            QuerySet,
+            "select_related",
+            autospec=True,
+            return_value=candidates,
+        ):
+            with patch.object(
+                QuerySet,
+                "bulk_update",
+                autospec=True,
+            ) as update:
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    "partially populated or conflicts",
+                ):
+                    self.run_migration_operation()
+
+        update.assert_not_called()
+        self.assertEqual(self.configuration_snapshot(), before)
+
+    def test_conflicting_configuration_is_rejected(self):
+        first = self.migration.PRODUCT_CONFIGURATIONS[0]
+        self.create_expected_products(
+            configuration_overrides={
+                first["sku"]: {
+                    "measurement_type": first["measurement_type"],
+                    "base_unit": first["base_unit"],
+                    "price_per_base_unit": Decimal("99.0000"),
+                    "minimum_quantity": first["minimum_quantity"],
+                    "quantity_step": first["quantity_step"],
+                    "package_size_quantity": first["package_size_quantity"],
+                    "package_size_unit": first["package_size_unit"],
+                    "currency": first["currency"],
+                }
+            }
+        )
+        before = self.configuration_snapshot()
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "partially populated or conflicts",
+        ):
+            self.run_migration_operation()
+
+        self.assertEqual(self.configuration_snapshot(), before)
+
+    def test_identity_mismatch_is_rejected(self):
+        first = self.migration.PRODUCT_CONFIGURATIONS[0]
+        self.create_expected_products(
+            identity_overrides={
+                first["sku"]: {"slug": "unexpected-product-slug"}
+            }
+        )
+        before = self.configuration_snapshot()
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "SKU, slug, name, or category does not match",
+        ):
+            self.run_migration_operation()
+
+        self.assertEqual(self.configuration_snapshot(), before)
+
+    def test_validation_failure_leaves_every_product_unchanged(self):
+        last = self.migration.PRODUCT_CONFIGURATIONS[-1]
+        self.create_expected_products(
+            configuration_overrides={
+                last["sku"]: {
+                    "measurement_type": last["measurement_type"],
+                    "base_unit": last["base_unit"],
+                    "price_per_base_unit": Decimal("99.0000"),
+                    "minimum_quantity": last["minimum_quantity"],
+                    "quantity_step": last["quantity_step"],
+                    "package_size_quantity": last["package_size_quantity"],
+                    "package_size_unit": last["package_size_unit"],
+                    "currency": last["currency"],
+                }
+            }
+        )
+        before = self.configuration_snapshot()
+
+        with patch.object(QuerySet, "bulk_update", autospec=True) as update:
+            with self.assertRaises(RuntimeError):
+                self.run_migration_operation()
+
+        update.assert_not_called()
+        self.assertEqual(self.configuration_snapshot(), before)
+
+    def test_migration_is_atomic_and_reverse_is_irreversible(self):
+        self.assertTrue(self.migration.Migration.atomic)
+        with self.assertRaises(IrreversibleError):
+            self.operation.reverse_code(
+                self.historical_apps,
+                self.schema_editor,
+            )
 
 class CreateProductTests(TestCase):
     def setUp(self):
@@ -2270,6 +2586,13 @@ class ProductAPIViewTests(TestCase):
             "sku": "API-FRESH-APPLES",
             "category": self.active_category.pk,
             "price": "12.50",
+            "measurement_type": "WEIGHT",
+            "base_unit": "g",
+            "price_per_base_unit": "0.1800",
+            "minimum_quantity": 250,
+            "quantity_step": 250,
+            "package_size_quantity": None,
+            "package_size_unit": None,
             "initial_stock": 10,
         }
         payload.update(overrides)
@@ -2381,6 +2704,290 @@ class ProductAPIViewTests(TestCase):
 
         self.assertEqual(response.status_code, 404)
 
+    def test_configured_product_responses_include_measurement_fields(self):
+        product = self.create_product_record(slug="api-measured-product")
+        product.measurement_type = "WEIGHT"
+        product.base_unit = "g"
+        product.price_per_base_unit = Decimal("0.1800")
+        product.minimum_quantity = 250
+        product.quantity_step = 250
+        product.currency = "INR"
+        product.save(
+            update_fields=(
+                "measurement_type",
+                "base_unit",
+                "price_per_base_unit",
+                "minimum_quantity",
+                "quantity_step",
+                "currency",
+            )
+        )
+
+        response = self.client.get(
+            reverse(
+                "products:product-detail",
+                kwargs={"slug": product.slug},
+            )
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            {
+                field: response.data[field]
+                for field in (
+                    "measurement_type",
+                    "base_unit",
+                    "price_per_base_unit",
+                    "minimum_quantity",
+                    "quantity_step",
+                    "package_size_quantity",
+                    "package_size_unit",
+                    "currency",
+                )
+            },
+            {
+                "measurement_type": "WEIGHT",
+                "base_unit": "g",
+                "price_per_base_unit": "0.1800",
+                "minimum_quantity": 250,
+                "quantity_step": 250,
+                "package_size_quantity": None,
+                "package_size_unit": None,
+                "currency": "INR",
+            },
+        )
+
+    def test_legacy_product_serializes_null_measurement_fields(self):
+        product = self.create_product_record(slug="api-legacy-product")
+
+        response = self.client.get(
+            reverse(
+                "products:product-detail",
+                kwargs={"slug": product.slug},
+            )
+        )
+
+        self.assertEqual(response.status_code, 200)
+        for field in (
+            "measurement_type",
+            "base_unit",
+            "price_per_base_unit",
+            "minimum_quantity",
+            "quantity_step",
+            "package_size_quantity",
+            "package_size_unit",
+            "currency",
+        ):
+            with self.subTest(field=field):
+                self.assertIn(field, response.data)
+                self.assertIsNone(response.data[field])
+
+    def test_create_rejects_client_supplied_currency(self):
+        self.client.force_authenticate(user=self.authorized_staff)
+
+        response = self.client.post(
+            reverse("products:product-create"),
+            self.product_payload(currency="INR"),
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.data["currency"],
+            ["This field is read-only."],
+        )
+        self.assertFalse(
+            Product.objects.filter(slug="api-fresh-apples").exists()
+        )
+
+    def test_active_product_creation_requires_complete_measurement_configuration(
+        self,
+    ):
+        self.client.force_authenticate(user=self.authorized_staff)
+        payload = self.product_payload()
+        payload.pop("base_unit")
+
+        response = self.client.post(
+            reverse("products:product-create"),
+            payload,
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("base_unit", response.data)
+        self.assertFalse(
+            Product.objects.filter(slug="api-fresh-apples").exists()
+        )
+
+    def test_create_rejects_measurement_type_and_base_unit_mismatch(self):
+        self.client.force_authenticate(user=self.authorized_staff)
+
+        response = self.client.post(
+            reverse("products:product-create"),
+            self.product_payload(base_unit="ml"),
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("base_unit", response.data)
+        self.assertFalse(
+            Product.objects.filter(slug="api-fresh-apples").exists()
+        )
+
+    def test_create_rejects_invalid_quantity_and_price_configuration(self):
+        self.client.force_authenticate(user=self.authorized_staff)
+        invalid_values = (
+            ("price_per_base_unit", "0.0000"),
+            ("minimum_quantity", 0),
+            ("quantity_step", 0),
+        )
+
+        for field, value in invalid_values:
+            with self.subTest(field=field):
+                response = self.client.post(
+                    reverse("products:product-create"),
+                    self.product_payload(**{field: value}),
+                    format="json",
+                )
+
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(field, response.data)
+                self.assertFalse(
+                    Product.objects.filter(
+                        slug="api-fresh-apples",
+                    ).exists()
+                )
+
+    def test_package_product_requires_complete_package_details(self):
+        self.client.force_authenticate(user=self.authorized_staff)
+
+        response = self.client.post(
+            reverse("products:product-create"),
+            self.product_payload(
+                measurement_type="PACKAGE",
+                base_unit="pack",
+            ),
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("package_size_quantity", response.data)
+        self.assertIn("package_size_unit", response.data)
+        self.assertFalse(
+            Product.objects.filter(slug="api-fresh-apples").exists()
+        )
+
+    def test_non_package_product_rejects_package_details(self):
+        self.client.force_authenticate(user=self.authorized_staff)
+
+        response = self.client.post(
+            reverse("products:product-create"),
+            self.product_payload(
+                package_size_quantity=125,
+                package_size_unit="g",
+            ),
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("package_size_quantity", response.data)
+        self.assertFalse(
+            Product.objects.filter(slug="api-fresh-apples").exists()
+        )
+
+    def test_create_accepts_valid_package_measurement_configuration(self):
+        self.client.force_authenticate(user=self.authorized_staff)
+
+        response = self.client.post(
+            reverse("products:product-create"),
+            self.product_payload(
+                measurement_type="PACKAGE",
+                base_unit="pack",
+                price_per_base_unit="180.0000",
+                minimum_quantity=1,
+                quantity_step=1,
+                package_size_quantity=125,
+                package_size_unit="g",
+            ),
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.data["measurement_type"], "PACKAGE")
+        self.assertEqual(response.data["base_unit"], "pack")
+        self.assertEqual(response.data["package_size_quantity"], 125)
+        self.assertEqual(response.data["package_size_unit"], "g")
+        self.assertEqual(response.data["currency"], "INR")
+
+    def test_inactive_legacy_product_can_be_created_without_measurement_data(
+        self,
+    ):
+        self.client.force_authenticate(user=self.authorized_staff)
+        payload = self.product_payload(is_active=False)
+        for field in (
+            "measurement_type",
+            "base_unit",
+            "price_per_base_unit",
+            "minimum_quantity",
+            "quantity_step",
+            "package_size_quantity",
+            "package_size_unit",
+        ):
+            payload.pop(field)
+
+        response = self.client.post(
+            reverse("products:product-create"),
+            payload,
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 201)
+        product = Product.objects.get(slug="api-fresh-apples")
+        self.assertFalse(product.is_active)
+        self.assertIsNone(product.measurement_type)
+        self.assertIsNone(product.currency)
+
+    def test_measurement_fields_remain_read_only_for_existing_products(self):
+        product = self.create_product_record(slug="api-update-readonly-product")
+        serializer = ProductSerializer(
+            instance=product,
+            data={"measurement_type": "WEIGHT"},
+            partial=True,
+        )
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("measurement_type", serializer.errors)
+
+    def test_legacy_price_original_price_and_stock_response_is_unchanged(self):
+        product = self.create_product_record(slug="api-price-stock-product")
+        product.original_price = Decimal("4.00")
+        product.save(update_fields=("original_price",))
+
+        response = self.client.get(
+            reverse(
+                "products:product-detail",
+                kwargs={"slug": product.slug},
+            )
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["price"], "3.50")
+        self.assertEqual(response.data["original_price"], "4.00")
+        self.assertEqual(response.data["stock_quantity"], 0)
+        self.assertIsInstance(response.data["stock_quantity"], int)
+
+        self.client.force_authenticate(user=self.authorized_staff)
+        stock_input_response = self.client.post(
+            reverse("products:product-create"),
+            self.product_payload(stock_quantity=9),
+            format="json",
+        )
+        self.assertEqual(stock_input_response.status_code, 400)
+        self.assertEqual(
+            stock_input_response.data["stock_quantity"],
+            ["This field is read-only."],
+        )
+
     def test_staff_with_add_permission_creates_product_and_initial_stock(self):
         self.client.force_authenticate(user=self.authorized_staff)
 
@@ -2393,6 +3000,10 @@ class ProductAPIViewTests(TestCase):
         self.assertEqual(response.status_code, 201)
         self.assertNotIn("initial_stock", response.data)
         self.assertEqual(response.data["stock_quantity"], 10)
+        self.assertEqual(response.data["measurement_type"], "WEIGHT")
+        self.assertEqual(response.data["base_unit"], "g")
+        self.assertEqual(response.data["price_per_base_unit"], "0.1800")
+        self.assertEqual(response.data["currency"], "INR")
 
         product = Product.objects.get(slug="api-fresh-apples")
         self.assertEqual(product.stock_quantity, 10)
