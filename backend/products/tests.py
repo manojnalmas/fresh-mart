@@ -46,6 +46,7 @@ from .models import (
 )
 from .services import (
     IdempotencyConflict,
+    _adjust_stock_for_admin_atomically,
     _apply_stock_change_with_ledger,
     _validate_stock_adjustment_input,
     adjust_stock_for_admin,
@@ -53,7 +54,13 @@ from .services import (
     deduct_stock_for_order,
     restore_stock_for_cancelled_order,
 )
-from .views import ProductCreateView, ProductDetailView, ProductListView
+from .serializers import AdminStockAdjustmentSerializer
+from .views import (
+    AdminStockAdjustmentAPIView,
+    ProductCreateView,
+    ProductDetailView,
+    ProductListView,
+)
 
 
 class ProductMeasurementConfigurationMigrationTests(TransactionTestCase):
@@ -1407,6 +1414,7 @@ class AdjustStockForAdminTests(TestCase):
         idempotency_token,
         quantity=None,
         actual_stock=None,
+        verify_stock_units=False,
     ):
         return adjust_stock_for_admin(
             product_id=self.product.pk,
@@ -1416,6 +1424,7 @@ class AdjustStockForAdminTests(TestCase):
             idempotency_token=idempotency_token,
             quantity=quantity,
             actual_stock=actual_stock,
+            verify_stock_units=verify_stock_units,
         )
 
     def assert_admin_transaction(
@@ -1557,6 +1566,46 @@ class AdjustStockForAdminTests(TestCase):
             existing_transaction.reason,
             "Original immutable ledger entry",
         )
+
+    def test_admin_adjustment_rejects_verification_intent_without_mutation(self):
+        initial_stock = self.product.stock_quantity
+        initial_count = InventoryTransaction.objects.filter(product=self.product).count()
+        for index, (transaction_type, values) in enumerate(((InventoryTransactionType.ADMIN_ADJUSTMENT, {"actual_stock": 14}), (InventoryTransactionType.STOCK_IN, {"quantity": 2}), (InventoryTransactionType.STOCK_OUT, {"quantity": 2}))):
+            with self.subTest(transaction_type=transaction_type):
+                with patch("products.services._adjust_stock_for_admin_atomically") as helper, CaptureQueriesContext(connection) as captured:
+                    with self.assertRaises(ValidationError) as raised:
+                        self.adjust_stock(transaction_type=transaction_type, reason="Verification attempt", idempotency_token=f"reject-{index}", verify_stock_units=True, **values)
+                helper.assert_not_called()
+                self.assertIn("verify_stock_units", raised.exception.message_dict)
+                sql = [q["sql"].lstrip().upper() for q in captured.captured_queries]
+                self.assertFalse(any(x.startswith(("INSERT", "UPDATE", "DELETE", "REPLACE", "SAVEPOINT", "RELEASE SAVEPOINT", "ROLLBACK TO SAVEPOINT")) for x in sql), sql)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock_quantity, initial_stock)
+        self.assertFalse(self.product.stock_unit_verified)
+        self.assertEqual(InventoryTransaction.objects.filter(product=self.product).count(), initial_count)
+
+    def test_atomic_adjustment_helper_rejects_verification_intent_directly(self):
+        initial_stock = self.product.stock_quantity
+        initial_count = InventoryTransaction.objects.filter(product=self.product).count()
+        principal_key = principal_key_for_admin(actor=self.admin)
+        requests = ((InventoryTransactionType.ADMIN_ADJUSTMENT, {"quantity": None, "actual_stock": 14}), (InventoryTransactionType.STOCK_IN, {"quantity": 2, "actual_stock": None}), (InventoryTransactionType.STOCK_OUT, {"quantity": 2, "actual_stock": None}))
+        for index, (transaction_type, values) in enumerate(requests):
+            payload = {"product_id": self.product.pk, "transaction_type": transaction_type.value, "reason": "Direct helper rejection"}
+            if values["actual_stock"] is not None:
+                payload["actual_stock"] = values["actual_stock"]
+            else:
+                payload["quantity"] = values["quantity"]
+            with self.subTest(transaction_type=transaction_type), CaptureQueriesContext(connection) as captured:
+                with self.assertRaises(ValidationError) as raised:
+                    _adjust_stock_for_admin_atomically(product_id=self.product.pk, transaction_type=transaction_type, reason="Direct helper rejection", actor=self.admin, principal_key=principal_key, idempotency_key=validate_idempotency_token(f"direct-{index}"), fingerprint_payload=payload, verify_stock_units=True, **values)
+            self.assertIn("verify_stock_units", raised.exception.message_dict)
+            self.assertIn("physical stock-count workflow", str(raised.exception))
+            dml = [q["sql"] for q in captured.captured_queries if q["sql"].lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE", "REPLACE"))]
+            self.assertEqual(dml, [])
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock_quantity, initial_stock)
+        self.assertFalse(self.product.stock_unit_verified)
+        self.assertEqual(InventoryTransaction.objects.filter(product=self.product).count(), initial_count)
 
     def test_stock_in_updates_product_and_creates_one_transaction(self):
         inventory_transaction = self.adjust_stock(
@@ -2514,11 +2563,53 @@ class CanonicalizationValidationTests(SimpleTestCase):
                     )
 
 
+class AdminStockAdjustmentSerializerTests(TestCase):
+    def test_verification_intent_is_rejected_for_all_adjustment_types(self):
+        payloads = ({"transaction_type": InventoryTransactionType.STOCK_IN, "reason": "Restock", "quantity": 2, "verify_stock_units": True}, {"transaction_type": InventoryTransactionType.STOCK_OUT, "reason": "Damage", "quantity": 2, "verify_stock_units": True}, {"transaction_type": InventoryTransactionType.ADMIN_ADJUSTMENT, "reason": "Count", "actual_stock": 12, "verify_stock_units": True})
+        for payload in payloads:
+            with self.subTest(transaction_type=payload["transaction_type"]):
+                serializer = AdminStockAdjustmentSerializer(data=payload)
+                with CaptureQueriesContext(connection) as captured:
+                    is_valid = serializer.is_valid()
+
+                self.assertFalse(is_valid)
+                dml_or_savepoint_sql = [
+                    query["sql"]
+                    for query in captured.captured_queries
+                    if query["sql"].lstrip().upper().startswith(
+                        (
+                            "INSERT",
+                            "UPDATE",
+                            "DELETE",
+                            "REPLACE",
+                            "SAVEPOINT",
+                            "RELEASE SAVEPOINT",
+                            "ROLLBACK TO SAVEPOINT",
+                        )
+                    )
+                ]
+                self.assertEqual(dml_or_savepoint_sql, [])
+                self.assertIn("verify_stock_units", serializer.errors)
+                self.assertIn("physical stock-count workflow", str(serializer.errors["verify_stock_units"]))
+
+    def test_omitted_and_false_verification_flags_are_accepted(self):
+        payloads = ({"transaction_type": InventoryTransactionType.STOCK_IN, "reason": "Restock", "quantity": 2}, {"transaction_type": InventoryTransactionType.STOCK_OUT, "reason": "Damage", "quantity": 2, "verify_stock_units": False}, {"transaction_type": InventoryTransactionType.ADMIN_ADJUSTMENT, "reason": "Count", "actual_stock": 12})
+        for payload in payloads:
+            with self.subTest(transaction_type=payload["transaction_type"]):
+                serializer = AdminStockAdjustmentSerializer(data=payload)
+                self.assertTrue(serializer.is_valid(), serializer.errors)
+                self.assertFalse(serializer.validated_data["verify_stock_units"])
+
+
 class ProductAPIViewTests(TestCase):
     def setUp(self):
         self.client = APIClient()
         self.add_product_permission = Permission.objects.get(
             codename="add_product",
+            content_type__app_label="products",
+        )
+        self.adjust_product_stock_permission = Permission.objects.get(
+            codename="adjust_product_stock",
             content_type__app_label="products",
         )
 
@@ -2527,6 +2618,7 @@ class ProductAPIViewTests(TestCase):
             is_staff=True,
             has_add_product=True,
         )
+        self.authorized_staff.user_permissions.add(self.adjust_product_stock_permission)
         self.customer = self.create_user(
             email="api-customer@example.com",
         )
@@ -2597,6 +2689,37 @@ class ProductAPIViewTests(TestCase):
         }
         payload.update(overrides)
         return payload
+
+    def test_stock_adjustment_rejects_verification_intent_without_mutation(self):
+        product = self.create_product_record(slug="commit1-verification-api")
+        self.client.force_authenticate(user=self.authorized_staff)
+        before = InventoryTransaction.objects.filter(product=product).count()
+        requests = ((InventoryTransactionType.ADMIN_ADJUSTMENT, {"actual_stock": 12}), (InventoryTransactionType.STOCK_IN, {"quantity": 2}), (InventoryTransactionType.STOCK_OUT, {"quantity": 2}))
+        for index, (transaction_type, values) in enumerate(requests):
+            with self.subTest(transaction_type=transaction_type):
+                with patch("products.views.adjust_stock_for_admin") as adjust, CaptureQueriesContext(connection) as captured:
+                    response = self.client.patch(reverse("products:admin-stock-adjustment", kwargs={"product_id": product.pk}), {"transaction_type": transaction_type, "reason": "Verification attempt", "verify_stock_units": True, **values}, format="json", HTTP_IDEMPOTENCY_KEY=f"commit1-reject-{index}")
+                adjust.assert_not_called()
+                sql = [q["sql"].lstrip().upper() for q in captured.captured_queries]
+                self.assertFalse(any(x.startswith(("INSERT", "UPDATE", "DELETE", "REPLACE", "SAVEPOINT", "RELEASE SAVEPOINT", "ROLLBACK TO SAVEPOINT")) for x in sql), sql)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("verify_stock_units", response.data)
+                self.assertIn("physical stock-count workflow", str(response.data["verify_stock_units"]))
+        product.refresh_from_db()
+        self.assertEqual(product.stock_quantity, 0)
+        self.assertFalse(product.stock_unit_verified)
+        self.assertEqual(InventoryTransaction.objects.filter(product=product).count(), before)
+
+    def test_stock_adjustment_success_preserves_normal_stock_in_behavior(self):
+        product = self.create_product_record(slug="commit1-stock-in-api")
+        self.client.force_authenticate(user=self.authorized_staff)
+        response = self.client.patch(reverse("products:admin-stock-adjustment", kwargs={"product_id": product.pk}), {"transaction_type": InventoryTransactionType.STOCK_IN, "reason": "Restock", "quantity": 3}, format="json", HTTP_IDEMPOTENCY_KEY="commit1-normal-stock-in")
+        self.assertEqual(response.status_code, 200)
+        product.refresh_from_db()
+        self.assertEqual(product.stock_quantity, 3)
+        self.assertFalse(product.stock_unit_verified)
+        self.assertEqual(response.data["product"]["stock_unit_verified"], False)
+        self.assertEqual(InventoryTransaction.objects.filter(product=product).count(), 1)
 
     def test_public_product_list_only_returns_active_products_in_active_categories(
         self,
@@ -3096,6 +3219,13 @@ class ProductAPIViewTests(TestCase):
                 "/api/v1/products/admin/create/",
                 "product-create",
                 ProductCreateView,
+            ),
+            (
+                "products:admin-stock-adjustment",
+                {"product_id": 1},
+                "/api/v1/products/admin/1/stock/",
+                "admin-stock-adjustment",
+                AdminStockAdjustmentAPIView,
             ),
         )
 

@@ -710,7 +710,13 @@ def _adjust_stock_for_admin_atomically(
     fingerprint_payload,
     quantity,
     actual_stock,
+    verify_stock_units=False,
 ):
+    if not isinstance(verify_stock_units, bool):
+        raise ValidationError({"verify_stock_units": "Must be a boolean."})
+    if verify_stock_units:
+        raise ValidationError({"verify_stock_units": "Stock units can only be verified through the physical stock-count workflow."})
+
     product = Product.objects.select_for_update().get(pk=product_id)
     existing_transaction = (
         InventoryTransaction.objects.select_for_update()
@@ -795,8 +801,14 @@ def adjust_stock_for_admin(
     idempotency_token,
     quantity=None,
     actual_stock=None,
+    verify_stock_units=False,
 ):
     principal_key = principal_key_for_admin(actor=actor)
+    if not isinstance(verify_stock_units, bool):
+        raise ValidationError({"verify_stock_units": "Must be a boolean."})
+    if verify_stock_units:
+        raise ValidationError({"verify_stock_units": "Stock units can only be verified through the physical stock-count workflow."})
+
     _validate_stock_adjustment_input(
         transaction_type=transaction_type,
         reason=reason,
@@ -844,6 +856,7 @@ def adjust_stock_for_admin(
             fingerprint_payload=fingerprint_payload,
             quantity=quantity,
             actual_stock=actual_stock,
+            verify_stock_units=verify_stock_units,
         )
     except IntegrityError as integrity_error:
         if not _is_idempotency_unique_violation(integrity_error):

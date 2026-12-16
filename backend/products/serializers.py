@@ -5,6 +5,7 @@ from rest_framework import serializers
 
 from .models import (
     Category,
+    InventoryTransactionType,
     Product,
     ProductBaseUnit,
     ProductCurrency,
@@ -74,6 +75,110 @@ class CategorySerializer(StrictModelSerializer):
             "updated_at",
         )
         read_only_fields = ("id", "created_at", "updated_at")
+
+
+class AdminStockAdjustmentSerializer(serializers.Serializer):
+    transaction_type = serializers.ChoiceField(
+        choices=(
+            InventoryTransactionType.STOCK_IN,
+            InventoryTransactionType.STOCK_OUT,
+            InventoryTransactionType.ADMIN_ADJUSTMENT,
+        )
+    )
+    reason = serializers.CharField(
+        allow_blank=False,
+        trim_whitespace=True,
+    )
+    quantity = serializers.IntegerField(
+        required=False,
+        allow_null=False,
+        min_value=1,
+    )
+    actual_stock = serializers.IntegerField(
+        required=False,
+        allow_null=False,
+        min_value=0,
+    )
+    verify_stock_units = serializers.BooleanField(
+        required=False,
+        default=False,
+    )
+
+    def to_internal_value(self, data):
+        if isinstance(data, Mapping):
+            unknown_fields = set(data) - set(self.fields)
+            if unknown_fields:
+                raise serializers.ValidationError(
+                    {
+                        field: ["Unknown field."]
+                        for field in sorted(unknown_fields)
+                    }
+                )
+
+        return super().to_internal_value(data)
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+
+        transaction_type = attrs["transaction_type"]
+        reason = attrs["reason"]
+        quantity = attrs.get("quantity")
+        actual_stock = attrs.get("actual_stock")
+        verify_stock_units = attrs["verify_stock_units"]
+
+        if not reason.strip():
+            raise serializers.ValidationError(
+                {"reason": "A reason is required."}
+            )
+        attrs["reason"] = reason.strip()
+
+        if verify_stock_units:
+            raise serializers.ValidationError(
+                {
+                    "verify_stock_units": (
+                        "Stock units can only be verified through the "
+                        "physical stock-count workflow."
+                    )
+                }
+            )
+
+        if isinstance(self.initial_data, Mapping):
+            for field in ("quantity", "actual_stock"):
+                if (
+                    field in self.initial_data
+                    and isinstance(self.initial_data[field], bool)
+                ):
+                    raise serializers.ValidationError(
+                        {field: "Must be an integer."}
+                    )
+
+        if transaction_type in (
+            InventoryTransactionType.STOCK_IN,
+            InventoryTransactionType.STOCK_OUT,
+        ):
+            if quantity is None:
+                raise serializers.ValidationError(
+                    {"quantity": "A positive quantity is required."}
+                )
+            if actual_stock is not None:
+                raise serializers.ValidationError(
+                    {
+                        "actual_stock": (
+                            "Only ADMIN_ADJUSTMENT accepts actual_stock."
+                        )
+                    }
+                )
+        elif transaction_type == InventoryTransactionType.ADMIN_ADJUSTMENT:
+            if quantity is not None:
+                raise serializers.ValidationError(
+                    {"quantity": "Use actual_stock for ADMIN_ADJUSTMENT."}
+                )
+            if actual_stock is None:
+                raise serializers.ValidationError(
+                    {"actual_stock": "Non-negative actual_stock is required."}
+                )
+
+        return attrs
 
 
 class ProductSerializer(StrictModelSerializer):

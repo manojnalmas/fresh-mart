@@ -173,6 +173,7 @@ class Product(models.Model):
         default=0,
         validators=[MinValueValidator(0)],
     )
+    stock_unit_verified = models.BooleanField(default=False)
     low_stock_threshold = models.PositiveIntegerField(
         default=5,
         validators=[MinValueValidator(0)],
