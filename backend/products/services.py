@@ -1141,6 +1141,62 @@ def adjust_stock_for_admin(
         )
 
 
+def _return_existing_stock_count(
+    *,
+    existing_audit,
+    fingerprint_payload,
+):
+    if fingerprint_payload.get("verify_stock_units") is True:
+        incoming_fingerprint = _fingerprint_stock_verification_retry(
+            fingerprint_payload,
+            existing_audit.fingerprint_version,
+        )
+    else:
+        try:
+            incoming_fingerprint = fingerprint_for_retry(
+                payload=fingerprint_payload,
+                stored_fingerprint_version=existing_audit.fingerprint_version,
+            )
+        except IdempotencyInputError as exc:
+            raise IdempotencyConflict(
+                "The idempotency key was already used for a different request."
+            ) from exc
+
+    if incoming_fingerprint != existing_audit.request_fingerprint:
+        raise IdempotencyConflict(
+            "The idempotency key was already used for a different request."
+        )
+
+    inventory_transaction = None
+    if existing_audit.difference != 0:
+        inventory_transaction = InventoryTransaction.objects.filter(
+            principal_key=existing_audit.principal_key,
+            idempotency_key=existing_audit.idempotency_key,
+        ).first()
+        if (
+            inventory_transaction is None
+            or inventory_transaction.product_id != existing_audit.product_id
+            or inventory_transaction.transaction_type
+            != InventoryTransactionType.ADMIN_ADJUSTMENT
+            or inventory_transaction.actor_id != existing_audit.actor_id
+            or inventory_transaction.actor_type != InventoryActorType.ADMIN
+            or inventory_transaction.source
+            != InventorySource.ADMIN_STOCK_ADJUSTMENT
+            or inventory_transaction.previous_stock
+            != existing_audit.previous_stock
+            or inventory_transaction.new_stock != existing_audit.actual_stock
+            or inventory_transaction.quantity != abs(existing_audit.difference)
+            or inventory_transaction.reason != existing_audit.reason
+            or inventory_transaction.fingerprint_version
+            != existing_audit.fingerprint_version
+            or inventory_transaction.request_fingerprint
+            != existing_audit.request_fingerprint
+        ):
+            raise RuntimeError(
+                "The stock-count audit has no matching inventory transaction."
+            )
+
+    return StockCountResult(existing_audit, inventory_transaction)
 
 
 @transaction.atomic(durable=True)
@@ -1250,6 +1306,20 @@ def _count_stock_for_admin_atomically(
     return StockCountResult(audit, inventory_transaction)
 
 
+@transaction.atomic(durable=True)
+def _get_stock_count_idempotency_race_winner(
+    *,
+    principal_key,
+    idempotency_key,
+):
+    return (
+        StockCountAudit.objects.select_for_update()
+        .filter(
+            principal_key=principal_key,
+            idempotency_key=idempotency_key,
+        )
+        .first()
+    )
 
 
 def count_stock_for_admin(

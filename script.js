@@ -1,10 +1,22 @@
 // Shopping cart management
-const CART_API_ORIGIN = window.location.hostname === 'localhost'
-    ? 'http://localhost:8000'
-    : 'http://127.0.0.1:8000';
+const CART_API_ORIGIN = window.FRESH_MART_API_ORIGIN;
+if (!CART_API_ORIGIN) {
+    throw new Error('The shared API origin is not configured.');
+}
 const CART_API_URL = `${CART_API_ORIGIN}/api/v1/cart/`;
 const CSRF_API_URL = `${CART_API_ORIGIN}/api/v1/auth/csrf/`;
 const AUTH_ME_API_URL = `${CART_API_ORIGIN}/api/v1/auth/me/`;
+const AUTH_LOGIN_API_URL = `${CART_API_ORIGIN}/api/v1/auth/login/`;
+const guestCartMeasurementFields = [
+    'measurement_type',
+    'base_unit',
+    'price_per_base_unit',
+    'minimum_quantity',
+    'quantity_step',
+    'package_size_quantity',
+    'package_size_unit',
+    'currency'
+];
 
 let guestCartLoadError = null;
 let cart = loadGuestCart();
@@ -12,6 +24,25 @@ let cartMode = 'pending';
 let cartSnapshot = null;
 let cartInitializationError = null;
 let cartReady = null;
+let loginInProgress = false;
+
+function getGuestCartMeasurementSnapshot(item) {
+    if (!item || typeof item !== 'object') {
+        return null;
+    }
+
+    const hasSnapshot = guestCartMeasurementFields.some(field =>
+        Object.prototype.hasOwnProperty.call(item, field)
+    );
+    if (!hasSnapshot) {
+        return null;
+    }
+
+    return Object.fromEntries(guestCartMeasurementFields.map(field => [
+        field,
+        item[field] ?? null
+    ]));
+}
 
 function loadGuestCart() {
     try {
@@ -82,14 +113,48 @@ function normalizeGuestCart(items) {
             id: String(id),
             name,
             price,
-            quantity
+            quantity,
+            ...(getGuestCartMeasurementSnapshot(item) ||
+                getGuestCartMeasurementSnapshot(nestedProduct) ||
+                {})
         };
         const existingIndex = itemIndexes.get(normalizedItem.id);
         if (existingIndex === undefined) {
             itemIndexes.set(normalizedItem.id, normalizedItems.length);
             normalizedItems.push(normalizedItem);
         } else {
-            normalizedItems[existingIndex].quantity += quantity;
+            const existing = normalizedItems[existingIndex];
+            const existingSnapshot =
+                getGuestCartMeasurementSnapshot(existing);
+            const incomingSnapshot =
+                getGuestCartMeasurementSnapshot(normalizedItem);
+            const incompatibleSnapshots =
+                existingSnapshot &&
+                incomingSnapshot &&
+                (
+                    existingSnapshot.measurement_type !==
+                        incomingSnapshot.measurement_type ||
+                    existingSnapshot.base_unit !== incomingSnapshot.base_unit
+                );
+            const ambiguousWeightMerge =
+                (existingSnapshot && !incomingSnapshot &&
+                    ['WEIGHT', 'VOLUME'].includes(
+                        existingSnapshot.measurement_type
+                    )) ||
+                (!existingSnapshot && incomingSnapshot &&
+                    ['WEIGHT', 'VOLUME'].includes(
+                        incomingSnapshot.measurement_type
+                    ));
+
+            if (incompatibleSnapshots || ambiguousWeightMerge) {
+                itemIndexes.set(normalizedItem.id, normalizedItems.length);
+                normalizedItems.push(normalizedItem);
+            } else {
+                existing.quantity += quantity;
+                if (incomingSnapshot) {
+                    Object.assign(existing, incomingSnapshot);
+                }
+            }
         }
     });
 
@@ -166,6 +231,13 @@ function normalizeApiCartItem(item) {
         price,
         quantity,
         lineTotal,
+        measurement_type: item.measurement_type ?? null,
+        base_unit: item.base_unit ?? null,
+        currency: item.currency ?? null,
+        unit_price: item.unit_price,
+        line_total: item.line_total,
+        package_size_quantity: item.package_size_quantity ?? null,
+        package_size_unit: item.package_size_unit ?? null,
         availableStock,
         isAvailable: item.is_available === true
     };
@@ -301,6 +373,7 @@ async function getCartSnapshot() {
             name: item.name,
             price,
             quantity,
+            ...(getGuestCartMeasurementSnapshot(item) || {}),
             lineTotal: price * quantity,
             availableStock: null,
             isAvailable: null
@@ -341,6 +414,209 @@ async function getCsrfToken() {
         throw new Error('The CSRF cookie was not set by the server.');
     }
     return token;
+}
+
+function setLoginStatus(message, type) {
+    const status = document.getElementById('loginStatus');
+    if (!status) {
+        return;
+    }
+
+    status.textContent = message;
+    status.className = `login-status${type ? ` login-status-${type}` : ''}`;
+    status.hidden = !message;
+    status.setAttribute('role', type === 'error' ? 'alert' : 'status');
+}
+
+async function getLoginError(response) {
+    let payload;
+    try {
+        payload = await response.json();
+    } catch {
+        return `Sign in failed (HTTP ${response.status}). Please try again.`;
+    }
+
+    if (payload && typeof payload.detail === 'string') {
+        return payload.detail;
+    }
+
+    const messages = payload && typeof payload === 'object'
+        ? Object.values(payload).flatMap(value =>
+            Array.isArray(value) ? value : [value]
+        ).filter(value => typeof value === 'string')
+        : [];
+    return messages.length
+        ? messages.join(' ')
+        : 'Sign in failed. Check your email and password.';
+}
+
+function saveRemainingGuestCart(items) {
+    try {
+        if (items.length === 0) {
+            localStorage.removeItem('cart');
+        } else {
+            localStorage.setItem('cart', JSON.stringify(items));
+        }
+    } catch {
+        throw new Error(
+            'The guest cart could not be updated in this browser.'
+        );
+    }
+}
+
+async function syncGuestCartAfterLogin(guestItems) {
+    if (guestCartLoadError) {
+        return {
+            success: false,
+            message: 'The saved guest cart could not be read; it was left unchanged.'
+        };
+    }
+    if (guestItems.length === 0) {
+        return { success: true, itemCount: 0 };
+    }
+
+    const productIds = guestItems.map(item => String(item.id));
+    if (new Set(productIds).size !== productIds.length) {
+        return {
+            success: false,
+            message: 'Some saved items could not be merged safely. Your guest cart remains saved.'
+        };
+    }
+
+    let remainingItems = guestItems.map(item => ({ ...item }));
+    while (remainingItems.length > 0) {
+        const guestItem = remainingItems[0];
+        const productId = Number(guestItem.id);
+        if (
+            !Number.isSafeInteger(productId) ||
+            productId < 1 ||
+            !Number.isSafeInteger(guestItem.quantity) ||
+            guestItem.quantity < 1
+        ) {
+            return {
+                success: false,
+                message: 'A saved item has invalid details. Your guest cart remains saved.'
+            };
+        }
+
+        try {
+            const apiItem = await sendCartMutation('items/', 'POST', {
+                product_id: productId,
+                quantity: guestItem.quantity
+            });
+            replaceAuthenticatedItem(apiItem);
+        } catch (error) {
+            return {
+                success: false,
+                message: `Your account is signed in, but a guest-cart item could not be added. It remains saved in this browser. ${error.message}`
+            };
+        }
+
+        remainingItems = remainingItems.slice(1);
+        try {
+            saveRemainingGuestCart(remainingItems);
+        } catch (error) {
+            return {
+                success: false,
+                message: `Your account cart was updated, but the saved guest cart could not be cleared. Check your account cart before retrying. ${error.message}`
+            };
+        }
+    }
+
+    return { success: true, itemCount: guestItems.length };
+}
+
+async function loginCustomer(event) {
+    event.preventDefault();
+    if (loginInProgress) {
+        return;
+    }
+
+    const form = event.currentTarget;
+    const emailInput = document.getElementById('loginEmail');
+    const passwordInput = document.getElementById('loginPassword');
+    const submitButton = document.getElementById('loginButton');
+    const loginPanel = document.getElementById('loginPanel');
+    loginInProgress = true;
+    submitButton.disabled = true;
+    setLoginStatus('Signing in…', 'info');
+
+    let loginAccepted = false;
+    try {
+        await initializeCart();
+        if (cartMode === 'authenticated') {
+            loginPanel.hidden = true;
+            return;
+        }
+        if (cartMode !== 'guest') {
+            throw cartInitializationError ||
+                new Error('The cart could not be initialized.');
+        }
+
+        const guestItems = cart.map(item => ({ ...item }));
+        const csrfToken = await getCsrfToken();
+        const response = await fetch(AUTH_LOGIN_API_URL, {
+            method: 'POST',
+            headers: {
+                Accept: 'application/json',
+                'Content-Type': 'application/json',
+                'X-CSRFToken': csrfToken
+            },
+            credentials: 'include',
+            body: JSON.stringify({
+                email: emailInput.value.trim(),
+                password: passwordInput.value
+            })
+        });
+        if (!response.ok) {
+            throw new Error(await getLoginError(response));
+        }
+        loginAccepted = true;
+
+        cartMode = 'pending';
+        cartReady = null;
+        cartSnapshot = null;
+        cartInitializationError = null;
+        await initializeCart();
+        if (cartMode !== 'authenticated') {
+            throw new Error(
+                'The login succeeded, but the customer session could not be verified.'
+            );
+        }
+
+        const syncResult = await syncGuestCartAfterLogin(guestItems);
+        form.hidden = true;
+        loginPanel.hidden = false;
+        setLoginStatus(
+            syncResult.success
+                ? syncResult.itemCount > 0
+                    ? 'Signed in successfully. Your guest cart has been added to your account.'
+                    : 'Signed in successfully.'
+                : `Signed in, but guest cart sync was incomplete. ${syncResult.message}`,
+            syncResult.success ? 'success' : 'error'
+        );
+        if (typeof displayCart === 'function') {
+            await displayCart();
+        }
+    } catch (error) {
+        if (loginAccepted) {
+            form.hidden = true;
+            loginPanel.hidden = false;
+            setLoginStatus(
+                `Sign in succeeded, but the account cart could not be loaded. Your guest cart was not intentionally cleared. ${error.message}`,
+                'error'
+            );
+        } else {
+            setLoginStatus(
+                error.message || 'Unable to sign in. Please try again.',
+                'error'
+            );
+        }
+    } finally {
+        passwordInput.value = '';
+        loginInProgress = false;
+        submitButton.disabled = false;
+    }
 }
 
 async function getResponseError(response) {
@@ -427,9 +703,14 @@ async function sendCartMutation(path, method, payload) {
     return response.json();
 }
 
-async function addToCart(product) {
+function getProductMeasurementSnapshot(product) {
+    return getGuestCartMeasurementSnapshot(product);
+}
+
+async function addToCart(product, quantity = 1) {
     try {
         await initializeCart();
+        const requestedQuantity = Number(quantity);
         if (
             !product ||
             (typeof product.id !== 'number' && typeof product.id !== 'string') ||
@@ -438,7 +719,9 @@ async function addToCart(product) {
             !Number.isInteger(Number(product.id)) ||
             Number(product.id) < 1 ||
             !Number.isFinite(Number(product.price)) ||
-            Number(product.price) <= 0
+            Number(product.price) <= 0 ||
+            !Number.isSafeInteger(requestedQuantity) ||
+            requestedQuantity < 1
         ) {
             throw new Error('The selected product is invalid.');
         }
@@ -446,6 +729,8 @@ async function addToCart(product) {
         if (cartMode === 'guest') {
             const updatedCart = cart.map(item => ({ ...item }));
             const productId = String(product.id);
+            const measurementSnapshot =
+                getProductMeasurementSnapshot(product);
             const existing = updatedCart.find(
                 item => String(item.id) === productId
             );
@@ -454,22 +739,61 @@ async function addToCart(product) {
                 if (!Number.isInteger(quantity) || quantity < 1) {
                     throw new Error('The saved guest cart has an invalid quantity.');
                 }
+                if (!Number.isSafeInteger(quantity + requestedQuantity)) {
+                    throw new Error('The selected product quantity is too large.');
+                }
+                const existingSnapshot =
+                    getGuestCartMeasurementSnapshot(existing);
+                const incomingType =
+                    measurementSnapshot
+                        ? measurementSnapshot.measurement_type
+                        : null;
+                const existingType =
+                    existingSnapshot
+                        ? existingSnapshot.measurement_type
+                        : null;
+                const incomingBaseUnit = measurementSnapshot
+                    ? measurementSnapshot.base_unit
+                    : null;
+                if (
+                    ['WEIGHT', 'VOLUME'].includes(incomingType) &&
+                    (!existingSnapshot || existingType !== incomingType)
+                ) {
+                    throw new Error(
+                        'This saved cart item has no matching measurement unit. Remove it, then add it again with a valid quantity.'
+                    );
+                }
+                if (
+                    existingSnapshot &&
+                    (
+                        existingType !== incomingType ||
+                        existingSnapshot.base_unit !== incomingBaseUnit
+                    )
+                ) {
+                    throw new Error(
+                        'This saved cart item uses different measurement settings. Remove it, then add it again.'
+                    );
+                }
                 existing.name = product.name;
                 existing.price = Number(product.price);
-                existing.quantity = quantity + 1;
+                existing.quantity = quantity + requestedQuantity;
+                if (measurementSnapshot) {
+                    Object.assign(existing, measurementSnapshot);
+                }
             } else {
                 updatedCart.push({
                     id: productId,
                     name: product.name,
                     price: Number(product.price),
-                    quantity: 1
+                    quantity: requestedQuantity,
+                    ...(measurementSnapshot || {})
                 });
             }
             saveGuestCart(updatedCart);
         } else if (cartMode === 'authenticated') {
             const item = await sendCartMutation('items/', 'POST', {
                 product_id: product.id,
-                quantity: 1
+                quantity: requestedQuantity
             });
             replaceAuthenticatedItem(item);
         } else {
@@ -508,7 +832,7 @@ async function removeFromCart(itemId) {
     );
 }
 
-async function updateQuantity(itemId, newQuantity) {
+async function updateQuantity(itemId, newQuantity, quantityRules = null) {
     if (newQuantity <= 0) {
         return removeFromCart(itemId);
     }
@@ -517,6 +841,40 @@ async function updateQuantity(itemId, newQuantity) {
     }
 
     await initializeCart();
+    const currentItem = cart.find(
+        cartItem => String(cartItem.id) === String(itemId)
+    );
+    const measurementType =
+        currentItem?.measurement_type || quantityRules?.measurement_type;
+    if (['WEIGHT', 'VOLUME'].includes(measurementType)) {
+        const minimumQuantity = Number(
+            quantityRules && quantityRules.minimum_quantity
+        );
+        const quantityStep = Number(
+            quantityRules && quantityRules.quantity_step
+        );
+        if (
+            !currentItem ||
+            !quantityRules ||
+            quantityRules.measurement_type !== currentItem.measurement_type ||
+            quantityRules.base_unit !== currentItem.base_unit ||
+            !Number.isSafeInteger(minimumQuantity) ||
+            minimumQuantity < 1 ||
+            !Number.isSafeInteger(quantityStep) ||
+            quantityStep < 1 ||
+            !Number.isSafeInteger(currentItem.quantity) ||
+            currentItem.quantity < minimumQuantity ||
+            (currentItem.quantity - minimumQuantity) % quantityStep !== 0 ||
+            !Number.isSafeInteger(newQuantity) ||
+            newQuantity < minimumQuantity ||
+            (newQuantity - minimumQuantity) % quantityStep !== 0
+        ) {
+            throw new Error(
+                'Measured quantities must follow the product minimum and step.'
+            );
+        }
+    }
+
     if (cartMode === 'guest') {
         const updatedCart = cart.map(item => ({ ...item }));
         const item = updatedCart.find(
@@ -579,8 +937,25 @@ function subscribeNewsletter(event) {
 
 // Initialize on page load
 document.addEventListener('DOMContentLoaded', () => {
-    initializeCart().catch(error => {
+    const loginForm = document.getElementById('loginForm');
+    const loginPanel = document.getElementById('loginPanel');
+    if (loginForm) {
+        loginForm.addEventListener('submit', loginCustomer);
+    }
+
+    initializeCart().then(() => {
+        if (loginPanel) {
+            loginPanel.hidden = cartMode === 'authenticated';
+        }
+    }).catch(error => {
         console.error('Unable to initialize the cart.', error);
+        if (loginPanel) {
+            loginPanel.hidden = false;
+            setLoginStatus(
+                'Unable to verify your sign-in state. Please try again.',
+                'error'
+            );
+        }
     });
 
     const style = document.createElement('style');

@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#f7f3e8">
+    <title>Inventory Dashboard - Fresh Mart</title>
+    <link rel="stylesheet" href="styles.css">
+    <link rel="stylesheet" href="admin-inventory.css">
+</head>
+<body class="admin-inventory-page">
+    <nav class="navbar admin-navbar" aria-label="Main navigation">
+        <div class="container">
+            <a class="navbar-brand" href="index.html" aria-label="Fresh Mart home">
+                <h1><span class="brand-mark">Fresh</span> Mart</h1>
+            </a>
+            <div class="admin-nav-links">
+                <span class="admin-nav-label">Administration</span>
+                <a href="products.html">Store products</a>
+            </div>
+        </div>
+    </nav>
+
+    <header class="admin-page-header">
+        <div class="container admin-header-content">
+            <div>
+                <p class="admin-eyebrow">Fresh Mart operations</p>
+                <h2>Inventory dashboard</h2>
+                <p>Review recorded stock, verify physical counts, and inspect inventory history.</p>
+            </div>
+            <button id="refreshDashboard" class="btn btn-secondary" type="button">
+                Refresh
+            </button>
+        </div>
+    </header>
+
+    <main class="admin-main">
+        <div class="container">
+            <div id="accessError" class="admin-alert admin-alert-error" role="alert" hidden></div>
+            <p id="dashboardMessage" class="admin-message" role="status" aria-live="polite">
+                Loading inventory…
+            </p>
+
+            <div id="dashboardContent" hidden>
+                <section class="admin-summary-section" aria-label="Inventory summary">
+                    <article class="admin-summary-card">
+                        <span class="admin-summary-label">Total products</span>
+                        <strong id="totalProducts" class="admin-summary-value">—</strong>
+                        <span class="admin-summary-note">All products in the catalog</span>
+                    </article>
+                    <article class="admin-summary-card">
+                        <span class="admin-summary-label">Verified products</span>
+                        <strong id="verifiedProducts" class="admin-summary-value">—</strong>
+                        <span class="admin-summary-note">Unit-verified stock records</span>
+                    </article>
+                    <article class="admin-summary-card admin-summary-caution">
+                        <span class="admin-summary-label">Unverified products</span>
+                        <strong id="unverifiedProducts" class="admin-summary-value">—</strong>
+                        <span class="admin-summary-note">Recorded quantities are not available stock</span>
+                    </article>
+                    <article class="admin-summary-card admin-summary-warning">
+                        <span class="admin-summary-label">Low stock</span>
+                        <strong id="lowStockProducts" class="admin-summary-value">—</strong>
+                        <span class="admin-summary-note">Verified products at or below threshold</span>
+                    </article>
+                    <article class="admin-summary-card admin-summary-danger">
+                        <span class="admin-summary-label">Out of stock</span>
+                        <strong id="outOfStockProducts" class="admin-summary-value">—</strong>
+                        <span class="admin-summary-note">Verified products with zero stock</span>
+                    </article>
+                </section>
+
+                <section class="admin-panel" aria-labelledby="inventoryHeading">
+                    <div class="admin-section-heading">
+                        <div>
+                            <p class="admin-eyebrow">Product records</p>
+                            <h3 id="inventoryHeading">Inventory</h3>
+                        </div>
+                        <span id="inventoryCount" class="admin-result-count"></span>
+                    </div>
+
+                    <form id="inventoryFilters" class="admin-filter-form">
+                        <label class="admin-field admin-search-field" for="inventorySearch">
+                            Search products
+                            <input
+                                id="inventorySearch"
+                                name="search"
+                                type="search"
+                                autocomplete="off"
+                                placeholder="Name, SKU, or slug"
+                            >
+                        </label>
+                        <label class="admin-field" for="inventoryStatusFilter">
+                            Inventory status
+                            <select id="inventoryStatusFilter" name="status">
+                                <option value="">All statuses</option>
+                                <option value="UNVERIFIED">Unverified</option>
+                                <option value="OUT_OF_STOCK">Out of stock</option>
+                                <option value="LOW_STOCK">Low stock</option>
+                                <option value="IN_STOCK">In stock</option>
+                            </select>
+                        </label>
+                        <button class="btn btn-primary admin-filter-button" type="submit">
+                            Apply filters
+                        </button>
+                    </form>
+
+                    <p id="inventoryLoading" class="admin-inline-message" role="status" aria-live="polite" hidden>
+                        Loading inventory…
+                    </p>
+                    <p id="inventoryMessage" class="admin-inline-message" role="status" aria-live="polite" hidden></p>
+                    <div id="inventoryEmpty" class="admin-empty-state" hidden>
+                        <strong>No products found</strong>
+                        <span>Try changing the search or status filter.</span>
+                    </div>
+                    <div class="admin-table-scroll">
+                        <table class="admin-table">
+                            <thead>
+                                <tr>
+                                    <th scope="col">Product</th>
+                                    <th scope="col">Measurement</th>
+                                    <th scope="col">Recorded stock</th>
+                                    <th scope="col">Threshold</th>
+                                    <th scope="col">Price</th>
+                                    <th scope="col">Status</th>
+                                    <th scope="col"><span class="visually-hidden">Actions</span></th>
+                                </tr>
+                            </thead>
+                            <tbody id="inventoryRows"></tbody>
+                        </table>
+                    </div>
+                    <nav class="admin-pagination" aria-label="Inventory pages">
+                        <button id="inventoryPrevious" class="btn btn-secondary btn-small" type="button" disabled>
+                            Previous
+                        </button>
+                        <span id="inventoryPageLabel" class="admin-page-number">Page 1</span>
+                        <button id="inventoryNext" class="btn btn-secondary btn-small" type="button" disabled>
+                            Next
+                        </button>
+                    </nav>
+                </section>
+
+                <section class="admin-panel" aria-labelledby="historyHeading">
+                    <div class="admin-section-heading">
+                        <div>
+                            <p class="admin-eyebrow">Append-only records</p>
+                            <h3 id="historyHeading">Inventory history</h3>
+                        </div>
+                    </div>
+
+                    <form id="historyFilters" class="admin-filter-form admin-history-filters">
+                        <label class="admin-field" for="historyProductId">
+                            Product ID
+                            <input id="historyProductId" name="product_id" type="number" min="1" inputmode="numeric">
+                        </label>
+                        <label class="admin-field" for="historyRecordType">
+                            Record type
+                            <select id="historyRecordType" name="record_type">
+                                <option value="">All records</option>
+                                <option value="MOVEMENT">Stock movement</option>
+                                <option value="PHYSICAL_COUNT">Physical count</option>
+                            </select>
+                        </label>
+                        <label class="admin-field" for="historyDateFrom">
+                            From
+                            <input id="historyDateFrom" name="date_from" type="date">
+                        </label>
+                        <label class="admin-field" for="historyDateTo">
+                            To
+                            <input id="historyDateTo" name="date_to" type="date">
+                        </label>
+                        <label class="admin-field" for="historyTransactionType">
+                            Transaction type
+                            <select id="historyTransactionType" name="transaction_type">
+                                <option value="">All movement types</option>
+                                <option value="STOCK_IN">Stock in</option>
+                                <option value="STOCK_OUT">Stock out</option>
+                                <option value="ADMIN_ADJUSTMENT">Admin adjustment</option>
+                                <option value="ORDER_RESERVED">Order reserved</option>
+                                <option value="ORDER_DEDUCTED">Order deducted</option>
+                                <option value="ORDER_CANCELLED">Order cancelled</option>
+                            </select>
+                        </label>
+                        <button class="btn btn-primary admin-filter-button" type="submit">
+                            Filter history
+                        </button>
+                    </form>
+
+                    <p id="historyMessage" class="admin-inline-message" role="status" aria-live="polite" hidden></p>
+                    <div id="historyEmpty" class="admin-empty-state" hidden>
+                        <strong>No inventory history found</strong>
+                        <span>Inventory movements and physical counts will appear here.</span>
+                    </div>
+                    <div class="admin-table-scroll">
+                        <table class="admin-table admin-history-table">
+                            <thead>
+                                <tr>
+                                    <th scope="col">Date and time</th>
+                                    <th scope="col">Product</th>
+                                    <th scope="col">Record</th>
+                                    <th scope="col">Stock details</th>
+                                    <th scope="col">Actor</th>
+                                    <th scope="col">Reason</th>
+                                    <th scope="col">Source / reference</th>
+                                </tr>
+                            </thead>
+                            <tbody id="historyRows"></tbody>
+                        </table>
+                    </div>
+                    <nav class="admin-pagination" aria-label="Inventory history pages">
+                        <button id="historyPrevious" class="btn btn-secondary btn-small" type="button" disabled>
+                            Previous
+                        </button>
+                        <span id="historyPageLabel" class="admin-page-number">Page 1</span>
+                        <button id="historyNext" class="btn btn-secondary btn-small" type="button" disabled>
+                            Next
+                        </button>
+                    </nav>
+                </section>
+            </div>
+        </div>
+    </main>
+
+    <dialog id="countDialog" class="admin-dialog" aria-labelledby="countDialogTitle">
+        <form id="countForm" class="admin-dialog-content">
+            <div class="admin-dialog-heading">
+                <div>
+                    <p class="admin-eyebrow">Physical stock count</p>
+                    <h2 id="countDialogTitle">Record actual stock</h2>
+                </div>
+                <button id="closeCountDialog" class="admin-dialog-close" type="button" aria-label="Close dialog">
+                    &times;
+                </button>
+            </div>
+            <p id="countProductName" class="admin-dialog-product"></p>
+            <p id="countRecordedNote" class="admin-recorded-note"></p>
+            <label class="admin-field" for="actualStockInput">
+                Actual physically counted quantity
+                <input
+                    id="actualStockInput"
+                    name="actual_stock"
+                    type="number"
+                    min="0"
+                    step="1"
+                    inputmode="numeric"
+                    required
+                >
+            </label>
+            <label class="admin-field" for="countReason">
+                Reason for count
+                <textarea id="countReason" name="reason" rows="3" maxlength="500" required></textarea>
+            </label>
+            <label id="verifyStockOption" class="admin-checkbox-field" hidden>
+                <input id="verifyStockUnits" name="verify_stock_units" type="checkbox">
+                <span>Confirm the stock measurement unit and configuration are verified</span>
+            </label>
+            <label class="admin-checkbox-field admin-confirm-field">
+                <input id="confirmPhysicalCount" name="confirm_physical_count" type="checkbox" required>
+                <span>I confirm that this is the actual physical count.</span>
+            </label>
+            <p id="countStatus" class="admin-inline-message" role="status" aria-live="polite" hidden></p>
+            <div class="admin-dialog-actions">
+                <button id="cancelCountDialog" class="btn btn-secondary" type="button">Cancel</button>
+                <button id="submitPhysicalCount" class="btn btn-primary" type="submit">
+                    Confirm physical count
+                </button>
+            </div>
+        </form>
+    </dialog>
+
+    <script src="runtime-config.js"></script>
+    <script src="admin-inventory.js"></script>
+</body>
+</html>

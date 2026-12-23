@@ -3,135 +3,150 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Fresh Mart - Your Premium Grocery Store</title>
+    <title>Fresh Mart - Fresh Groceries Delivered</title>
     <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-    <!-- Navigation -->
+    <div class="announcement-bar">
+        <div class="container">
+            Fresh groceries every day | Easy online shopping
+        </div>
+    </div>
+
     <nav class="navbar">
         <div class="container">
-            <div class="navbar-brand">
-                <h1>🛒 Fresh Mart</h1>
-            </div>
+            <a class="navbar-brand" href="index.html" aria-label="Fresh Mart home">
+                <h1><span class="brand-mark">Fresh</span> Mart</h1>
+            </a>
             <ul class="nav-menu">
                 <li><a href="index.html" class="active">Home</a></li>
                 <li><a href="products.html">Products</a></li>
                 <li><a href="about.html">About</a></li>
                 <li><a href="contact.html">Contact</a></li>
-                <li><a href="cart.html" class="cart-link">Cart <span class="cart-count">0</span></a></li>
+                <li>
+                    <a href="cart.html" class="cart-link">
+                        Cart <span class="cart-count">0</span>
+                    </a>
+                </li>
             </ul>
         </div>
     </nav>
 
-    <!-- Hero Section -->
     <section class="hero">
-        <div class="hero-content">
-            <h2>Welcome to Fresh Mart</h2>
-            <p>Your trusted source for fresh, quality groceries delivered to your door</p>
-            <a href="products.html" class="btn btn-primary">Shop Now</a>
-        </div>
-    </section>
-
-    <!-- Featured Products -->
-    <section class="featured-section">
         <div class="container">
-            <h2>Featured Products</h2>
-            <div class="products-grid">
-                <div class="product-card">
-                    <div class="product-image">🍎</div>
-                    <h3>Fresh Apples</h3>
-                    <p>Crisp and juicy organic apples</p>
-                    <div class="product-info">
-                        <span class="price">$3.99</span>
-                        <button class="btn btn-small" onclick="addToCart('Fresh Apples', 3.99)">Add to Cart</button>
-                    </div>
+            <div class="hero-content">
+                <span class="hero-eyebrow">Fresh groceries, made easy</span>
+                <h2>Fresh food for every day.</h2>
+                <p>Shop everyday fruits, vegetables, dairy and pantry essentials from Fresh Mart.</p>
+                <div class="hero-actions">
+                    <a href="products.html" class="btn btn-primary">Shop Now</a>
+                    <a href="#featured-products" class="btn btn-secondary">View Featured</a>
                 </div>
-                <div class="product-card">
-                    <div class="product-image">🥬</div>
-                    <h3>Organic Lettuce</h3>
-                    <p>Fresh, crisp organic lettuce</p>
-                    <div class="product-info">
-                        <span class="price">$2.49</span>
-                        <button class="btn btn-small" onclick="addToCart('Organic Lettuce', 2.49)">Add to Cart</button>
-                    </div>
-                </div>
-                <div class="product-card">
-                    <div class="product-image">🥕</div>
-                    <h3>Carrots</h3>
-                    <p>Sweet and crunchy carrots</p>
-                    <div class="product-info">
-                        <span class="price">$1.99</span>
-                        <button class="btn btn-small" onclick="addToCart('Carrots', 1.99)">Add to Cart</button>
-                    </div>
-                </div>
-                <div class="product-card">
-                    <div class="product-image">🍊</div>
-                    <h3>Fresh Oranges</h3>
-                    <p>Juicy and sweet oranges</p>
-                    <div class="product-info">
-                        <span class="price">$4.49</span>
-                        <button class="btn btn-small" onclick="addToCart('Fresh Oranges', 4.49)">Add to Cart</button>
-                    </div>
-                </div>
+            </div>
+            <div class="hero-image">
+                <img
+                    src="https://images.unsplash.com/photo-1542838132-92c53300491e?auto=format&fit=crop&w=1000&q=85"
+                    alt="Fresh fruits and vegetables at a grocery store"
+                >
             </div>
         </div>
     </section>
 
-    <!-- Promotions -->
-    <section class="promotions">
+    <section class="categories-section">
         <div class="container">
-            <h2>Special Offers</h2>
-            <div class="promo-grid">
-                <div class="promo-card">
-                    <h3>🎉 Weekend Special</h3>
-                    <p>Get 20% off on all produce</p>
-                </div>
-                <div class="promo-card">
-                    <h3>🚚 Free Delivery</h3>
-                    <p>On orders over $50</p>
-                </div>
-                <div class="promo-card">
-                    <h3>👥 Member Rewards</h3>
-                    <p>Earn points on every purchase</p>
-                </div>
+            <div class="section-heading">
+                <h2>Shop by category</h2>
+                <a href="products.html">View all products</a>
+            </div>
+            <div class="category-grid">
+                <a class="category-card" href="products.html">
+                    <div class="category-image">
+                        <img
+                            src="https://images.pexels.com/photos/6978242/pexels-photo-6978242.jpeg?auto=compress&amp;cs=tinysrgb&amp;w=800"
+                            alt="Fresh fruit"
+                        >
+                        <span class="category-image-fallback" aria-hidden="true">🍎</span>
+                    </div>
+                    <h3>Fruits</h3>
+                </a>
+                <a class="category-card" href="products.html">
+                    <div class="category-image">
+                        <img
+                            src="https://images.pexels.com/photos/40728713/pexels-photo-40728713.jpeg?auto=compress&amp;cs=tinysrgb&amp;w=800"
+                            alt="Fresh vegetables"
+                        >
+                        <span class="category-image-fallback" aria-hidden="true">🥬</span>
+                    </div>
+                    <h3>Vegetables</h3>
+                </a>
+                <a class="category-card" href="products.html">
+                    <div class="category-image">
+                        <img
+                            src="https://images.pexels.com/photos/6803747/pexels-photo-6803747.jpeg?auto=compress&amp;cs=tinysrgb&amp;w=800"
+                            alt="Milk and dairy products"
+                        >
+                        <span class="category-image-fallback" aria-hidden="true">🥛</span>
+                    </div>
+                    <h3>Dairy</h3>
+                </a>
+                <a class="category-card" href="products.html">
+                    <div class="category-image">
+                        <img
+                            src="https://images.pexels.com/photos/10568352/pexels-photo-10568352.jpeg?auto=compress&amp;cs=tinysrgb&amp;w=800"
+                            alt="Pantry grocery products"
+                        >
+                        <span class="category-image-fallback" aria-hidden="true">🛍️</span>
+                    </div>
+                    <h3>Pantry</h3>
+                </a>
             </div>
         </div>
     </section>
 
-    <!-- Why Choose Us -->
+    <section class="featured-section" id="featured-products">
+        <div class="container">
+            <div class="section-heading">
+                <h2>Featured products</h2>
+                <a href="products.html">Browse all</a>
+            </div>
+            <div class="products-grid" id="featuredProductsContainer">
+                <p class="featured-status" role="status">Loading featured products...</p>
+            </div>
+        </div>
+    </section>
+
     <section class="why-us">
         <div class="container">
-            <h2>Why Choose Fresh Mart?</h2>
+            <h2>Shopping made simple</h2>
             <div class="features-grid">
                 <div class="feature">
-                    <div class="feature-icon">✓</div>
-                    <h3>Fresh & Quality</h3>
-                    <p>We source the freshest products daily from trusted suppliers</p>
+                    <div class="feature-icon">F</div>
+                    <h3>Fresh Selection</h3>
+                    <p>Fresh produce and everyday grocery essentials.</p>
                 </div>
                 <div class="feature">
-                    <div class="feature-icon">✓</div>
-                    <h3>Best Prices</h3>
-                    <p>Competitive pricing with regular discounts and promotions</p>
+                    <div class="feature-icon">P</div>
+                    <h3>Clear Prices</h3>
+                    <p>Simple product prices and cart totals.</p>
                 </div>
                 <div class="feature">
-                    <div class="feature-icon">✓</div>
-                    <h3>Fast Delivery</h3>
-                    <p>Quick and reliable delivery within 24-48 hours</p>
+                    <div class="feature-icon">D</div>
+                    <h3>Home Delivery</h3>
+                    <p>Convenient grocery delivery to your address.</p>
                 </div>
                 <div class="feature">
-                    <div class="feature-icon">✓</div>
-                    <h3>Customer Support</h3>
-                    <p>24/7 dedicated support for all your queries</p>
+                    <div class="feature-icon">S</div>
+                    <h3>Easy Shopping</h3>
+                    <p>Browse, search and add products to your cart.</p>
                 </div>
             </div>
         </div>
     </section>
 
-    <!-- Newsletter -->
     <section class="newsletter">
         <div class="container">
-            <h2>Subscribe to Our Newsletter</h2>
-            <p>Get exclusive deals and recipes delivered to your inbox</p>
+            <h2>Stay updated with Fresh Mart</h2>
+            <p>Subscribe to receive grocery updates and newsletter messages.</p>
             <form class="newsletter-form" onsubmit="subscribeNewsletter(event)">
                 <input type="email" placeholder="Enter your email" required>
                 <button type="submit" class="btn btn-primary">Subscribe</button>
@@ -139,13 +154,12 @@
         </div>
     </section>
 
-    <!-- Footer -->
     <footer class="footer">
         <div class="container">
             <div class="footer-content">
                 <div class="footer-section">
                     <h3>About Fresh Mart</h3>
-                    <p>Your one-stop shop for fresh groceries and pantry essentials</p>
+                    <p>Your online grocery store for fresh produce and pantry essentials.</p>
                 </div>
                 <div class="footer-section">
                     <h3>Quick Links</h3>
@@ -160,7 +174,7 @@
                     <h3>Contact Info</h3>
                     <p>📞 +91 9059176024</p>
                     <p>📧 info@freshmart.com</p>
-                    <p>📍 123 Market Street, Hyderabad, Telangana</p>
+                    <p>📍 Hyderabad, Telangana</p>
                 </div>
             </div>
             <div class="footer-bottom">
@@ -169,6 +183,247 @@
         </div>
     </footer>
 
+    <script src="runtime-config.js"></script>
+    <script src="product-images.js"></script>
     <script src="script.js"></script>
+    <script>
+        const featuredApiUrl = `${window.FRESH_MART_API_ORIGIN}/api/v1/products/`;
+        const featuredProductImageUrls =
+            window.FRESH_MART_PRODUCT_IMAGES || new Map();
+        const featuredProductEmojiFallbacks = new Map([
+            ['fresh apples', '🍎'],
+            ['fresh oranges', '🍊'],
+            ['bananas', '🍌'],
+            ['strawberries', '🍓'],
+            ['blueberries', '🫐'],
+            ['watermelon', '🍉'],
+            ['organic lettuce', '🥬'],
+            ['carrots', '🥕'],
+            ['broccoli', '🥦'],
+            ['bell peppers', '🫑'],
+            ['tomatoes', '🍅'],
+            ['potatoes', '🥔'],
+            ['milk (1l)', '🥛'],
+            ['cheddar cheese', '🧀'],
+            ['yogurt', '🥛'],
+            ['butter', '🧈'],
+            ['eggs (12pc)', '🥚'],
+            ['cream', '🥛'],
+            ['bread', '🍞'],
+            ['pasta', '🍝'],
+            ['rice', '🍚'],
+            ['olive oil', '🫒'],
+            ['cereal', '🥣'],
+            ['coffee', '☕']
+        ]);
+        const featuredPriceFormatter = new Intl.NumberFormat('en-IN', {
+            style: 'currency',
+            currency: 'INR',
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 4
+        });
+        const featuredMeasurementUnits = {
+            WEIGHT: { baseUnit: 'g', multiplier: 1000, label: '/kg' },
+            VOLUME: { baseUnit: 'ml', multiplier: 1000, label: '/L' },
+            COUNT: { baseUnit: 'pc', multiplier: 1, label: '/pc' },
+            PACKAGE: { baseUnit: 'pack', multiplier: 1, label: '/pack' }
+        };
+
+        function getFeaturedPriceText(product) {
+            const measurementFields = [
+                product.measurement_type,
+                product.base_unit,
+                product.price_per_base_unit,
+                product.minimum_quantity,
+                product.quantity_step,
+                product.package_size_quantity,
+                product.package_size_unit
+            ];
+            const hasMeasurementData = measurementFields.some(
+                value => value !== null && value !== undefined
+            );
+
+            if (!hasMeasurementData) {
+                const legacyPrice = Number(product.price);
+                return Number.isFinite(legacyPrice) && legacyPrice > 0
+                    ? featuredPriceFormatter.format(legacyPrice)
+                    : 'Price unavailable';
+            }
+
+            const unit = featuredMeasurementUnits[product.measurement_type];
+            const pricePerBaseUnit = Number(product.price_per_base_unit);
+            if (
+                !unit ||
+                product.base_unit !== unit.baseUnit ||
+                product.currency !== 'INR' ||
+                !Number.isFinite(pricePerBaseUnit) ||
+                pricePerBaseUnit <= 0 ||
+                !Number.isInteger(product.minimum_quantity) ||
+                product.minimum_quantity < 1 ||
+                !Number.isInteger(product.quantity_step) ||
+                product.quantity_step < 1
+            ) {
+                return 'Price unavailable';
+            }
+
+            if (product.measurement_type === 'PACKAGE') {
+                if (
+                    !Number.isInteger(product.package_size_quantity) ||
+                    product.package_size_quantity < 1 ||
+                    !['g', 'ml', 'pc'].includes(product.package_size_unit)
+                ) {
+                    return 'Price unavailable';
+                }
+            } else if (
+                (
+                    product.package_size_quantity !== null &&
+                    product.package_size_quantity !== undefined
+                ) ||
+                (
+                    product.package_size_unit !== null &&
+                    product.package_size_unit !== undefined
+                )
+            ) {
+                return 'Price unavailable';
+            }
+
+            return `${featuredPriceFormatter.format(
+                pricePerBaseUnit * unit.multiplier
+            )} ${unit.label}`;
+        }
+
+        function getFeaturedImageUrl(imageUrl) {
+            if (typeof imageUrl !== 'string' || !imageUrl.trim()) {
+                return null;
+            }
+
+            try {
+                const url = new URL(imageUrl.trim(), featuredApiUrl);
+                if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+                    return null;
+                }
+                return url.href;
+            } catch {
+                return null;
+            }
+        }
+
+        function createFeaturedCard(product) {
+            const card = document.createElement('article');
+            card.className = 'product-card';
+
+            const imageContainer = document.createElement('div');
+            imageContainer.className = 'product-image';
+            const emojiFallback = document.createElement('span');
+            const productName = product.name.trim().toLowerCase();
+            emojiFallback.textContent =
+                featuredProductEmojiFallbacks.get(productName) || '🛒';
+
+            const imageSources = [
+                getFeaturedImageUrl(product.image_url),
+                featuredProductImageUrls.get(productName) || null
+            ].filter((url, index, sources) => (
+                url && sources.indexOf(url) === index
+            ));
+
+            const image = document.createElement('img');
+            image.alt = product.name;
+            image.loading = 'lazy';
+            imageContainer.appendChild(image);
+
+            let imageSourceIndex = 0;
+            const tryNextImage = () => {
+                if (imageSourceIndex < imageSources.length) {
+                    image.src = imageSources[imageSourceIndex];
+                    imageSourceIndex += 1;
+                } else {
+                    imageContainer.replaceChildren(emojiFallback);
+                }
+            };
+            image.addEventListener('error', tryNextImage);
+            tryNextImage();
+
+            const name = document.createElement('h3');
+            name.textContent = product.name;
+
+            const category = document.createElement('p');
+            category.className = 'product-category';
+            category.textContent = product.category_name;
+
+            const productInfo = document.createElement('div');
+            productInfo.className = 'product-info';
+
+            const price = document.createElement('span');
+            price.className = 'price';
+            price.textContent = getFeaturedPriceText(product);
+
+            const addButton = document.createElement('button');
+            addButton.type = 'button';
+            addButton.className = 'btn btn-small';
+            addButton.textContent = 'Add to Cart';
+            addButton.addEventListener('click', () => {
+                addToCart({
+                    id: product.id,
+                    name: product.name,
+                    price: Number(product.price)
+                });
+            });
+
+            productInfo.append(price, addButton);
+            card.append(imageContainer, name, category, productInfo);
+            return card;
+        }
+
+        async function loadFeaturedProducts() {
+            const container = document.getElementById('featuredProductsContainer');
+
+            try {
+                const response = await fetch(featuredApiUrl, {
+                    headers: { Accept: 'application/json' }
+                });
+                if (!response.ok) {
+                    throw new Error(`Products API returned ${response.status}.`);
+                }
+
+                const payload = await response.json();
+                const products = Array.isArray(payload)
+                    ? payload
+                    : payload && Array.isArray(payload.results)
+                        ? payload.results
+                        : null;
+
+                if (!products) {
+                    throw new Error('The Products API returned an invalid response.');
+                }
+
+                const featured = products
+                    .filter(product => product && product.is_active !== false)
+                    .slice(0, 8);
+
+                if (featured.length === 0) {
+                    container.innerHTML =
+                        '<p class="featured-status" role="status">No featured products available.</p>';
+                    return;
+                }
+
+                container.replaceChildren(
+                    ...featured.map(createFeaturedCard)
+                );
+            } catch (error) {
+                console.error('Unable to load featured products.', error);
+                container.innerHTML =
+                    '<p class="featured-status" role="alert">Unable to load featured products. Please try again later.</p>';
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', loadFeaturedProducts);
+
+        document.querySelectorAll('.category-card img').forEach(image => {
+            image.addEventListener('error', () => {
+                image.hidden = true;
+                image.parentElement.classList.add('image-unavailable');
+            }, { once: true });
+        });
+    </script>
 </body>
 </html>

@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Shopping Cart - Fresh Mart</title>
-    <link rel="stylesheet" href="styles.css">
+    <link rel="stylesheet" href="styles.css?v=20261216-1">
 </head>
 <body>
     <!-- Navigation -->
@@ -33,6 +33,23 @@
     <!-- Cart Section -->
     <section class="cart-section">
         <div class="container">
+            <section id="loginPanel" class="customer-login" aria-labelledby="loginHeading" hidden>
+                <h2 id="loginHeading">Customer Sign In</h2>
+                <p class="login-description">Sign in to sync your guest cart with your account.</p>
+                <form id="loginForm" class="login-form">
+                    <label class="login-field" for="loginEmail">
+                        Email
+                        <input id="loginEmail" name="email" type="email" autocomplete="username" required>
+                    </label>
+                    <label class="login-field" for="loginPassword">
+                        Password
+                        <input id="loginPassword" name="password" type="password" autocomplete="current-password" required>
+                    </label>
+                    <button id="loginButton" class="btn btn-primary" type="submit">Sign In</button>
+                </form>
+                <p id="loginStatus" class="login-status" role="status" aria-live="polite" hidden></p>
+            </section>
+
             <div class="cart-wrapper">
                 <!-- Cart Items -->
                 <div class="cart-items">
@@ -50,20 +67,20 @@
                     <h3>Order Summary</h3>
                     <div class="summary-item">
                         <span>Subtotal:</span>
-                        <span id="subtotal">$0.00</span>
+                        <span id="subtotal">₹0.00</span>
                     </div>
                     <div class="summary-item">
                         <span>Shipping:</span>
-                        <span id="shipping">$0.00</span>
+                        <span id="shipping">₹0.00</span>
                     </div>
                     <div class="summary-item">
                         <span>Tax:</span>
-                        <span id="tax">$0.00</span>
+                        <span id="tax">₹0.00</span>
                     </div>
                     <hr>
                     <div class="summary-item total">
                         <span>Total:</span>
-                        <span id="total">$0.00</span>
+                        <span id="total">₹0.00</span>
                     </div>
                     <button id="checkoutBtn" class="btn btn-primary btn-full" onclick="checkout()">Proceed to Checkout</button>
                     <a href="products.html" class="btn btn-secondary btn-full">Continue Shopping</a>
@@ -102,7 +119,8 @@
         </div>
     </footer>
 
-    <script src="script.js"></script>
-    <script src="cart.js"></script>
+    <script src="runtime-config.js?v=20261215-1"></script>
+    <script src="script.js?v=20261216-1"></script>
+    <script src="cart.js?v=20261215-1"></script>
 </body>
 </html>

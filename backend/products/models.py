@@ -78,6 +78,7 @@ class ProductQuerySet(models.QuerySet):
             )
         return super().bulk_update(objs, fields, batch_size=batch_size)
 
+
 class ProductMeasurementType(models.TextChoices):
     WEIGHT = "WEIGHT", "Weight"
     VOLUME = "VOLUME", "Volume"
@@ -438,9 +439,6 @@ class MySQLASCIICharFieldFixed(models.CharField):
                 "CHARACTER SET ascii COLLATE ascii_bin"
             )
         return super().db_type(connection)
-
-
-
 
 
 def mysql_binary_equal(field_name, other_field_name):
@@ -1042,6 +1040,8 @@ class InventoryTransaction(models.Model):
         result = super().save(*args, **kwargs)
         return result
 
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Inventory transaction history is append-only.")
 
 
 class StockCountAuditQuerySet(models.QuerySet):
@@ -1776,5 +1776,3 @@ class InventoryIdempotencyRecord(models.Model):
 
     def delete(self, *args, **kwargs):
         raise ValidationError("Inventory idempotency records are immutable.")
-    def delete(self, *args, **kwargs):
-        raise ValidationError("Inventory transaction history is append-only.")

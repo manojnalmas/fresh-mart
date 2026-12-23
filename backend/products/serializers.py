@@ -37,8 +37,6 @@ _PRODUCT_MEASUREMENT_BASE_UNITS = {
 }
 
 
-
-
 class StrictModelSerializer(serializers.ModelSerializer):
     def to_internal_value(self, data):
         if isinstance(data, Mapping):
@@ -223,6 +221,188 @@ class AdminPhysicalStockCountSerializer(serializers.Serializer):
         return reason
 
 
+class AdminInventoryProductSerializer(serializers.ModelSerializer):
+    category_is_active = serializers.BooleanField(
+        source="category.is_active",
+        read_only=True,
+    )
+    measurement_type = serializers.CharField(
+        allow_null=True,
+        read_only=True,
+    )
+    stock_base_unit = serializers.CharField(
+        source="base_unit",
+        allow_null=True,
+        read_only=True,
+    )
+    recorded_stock_quantity = serializers.IntegerField(
+        source="stock_quantity",
+        read_only=True,
+    )
+    price_per_base_unit = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=4,
+        allow_null=True,
+        read_only=True,
+    )
+    price_display_unit = serializers.CharField(
+        source="base_unit",
+        allow_null=True,
+        read_only=True,
+    )
+    minimum_quantity = serializers.IntegerField(
+        allow_null=True,
+        read_only=True,
+    )
+    package_size_quantity = serializers.IntegerField(
+        allow_null=True,
+        read_only=True,
+    )
+    package_size_unit = serializers.CharField(
+        allow_null=True,
+        read_only=True,
+    )
+    currency = serializers.CharField(
+        allow_null=True,
+        read_only=True,
+    )
+    inventory_status = serializers.CharField(read_only=True)
+
+    class Meta:
+        model = Product
+        fields = (
+            "id",
+            "name",
+            "is_active",
+            "category_is_active",
+            "measurement_type",
+            "stock_base_unit",
+            "recorded_stock_quantity",
+            "stock_unit_verified",
+            "low_stock_threshold",
+            "inventory_status",
+            "price",
+            "currency",
+            "price_per_base_unit",
+            "price_display_unit",
+            "minimum_quantity",
+            "package_size_quantity",
+            "package_size_unit",
+        )
+        read_only_fields = fields
+
+
+class AdminInventoryHistoryFilterSerializer(serializers.Serializer):
+    product_id = serializers.IntegerField(required=False, min_value=1)
+    record_type = serializers.ChoiceField(
+        choices=("MOVEMENT", "PHYSICAL_COUNT"),
+        required=False,
+    )
+    date_from = serializers.DateField(required=False)
+    date_to = serializers.DateField(required=False)
+    transaction_type = serializers.ChoiceField(
+        choices=InventoryTransactionType.choices,
+        required=False,
+    )
+
+    def to_internal_value(self, data):
+        if isinstance(data, Mapping):
+            pagination_fields = {"page", "page_size"}
+            unknown_fields = set(data) - set(self.fields) - pagination_fields
+            if unknown_fields:
+                raise serializers.ValidationError(
+                    {
+                        field: ["Unknown filter."]
+                        for field in sorted(unknown_fields)
+                    }
+                )
+        return super().to_internal_value(data)
+
+    def validate(self, attrs):
+        date_from = attrs.get("date_from")
+        date_to = attrs.get("date_to")
+        if date_from is not None and date_to is not None and date_from > date_to:
+            raise serializers.ValidationError(
+                {"date_to": "Must be on or after date_from."}
+            )
+        if (
+            attrs.get("record_type") == "PHYSICAL_COUNT"
+            and "transaction_type" in attrs
+        ):
+            raise serializers.ValidationError(
+                {
+                    "transaction_type": (
+                        "This filter applies only to MOVEMENT records."
+                    )
+                }
+            )
+        return attrs
+
+
+class AdminInventoryHistoryRecordSerializer(serializers.Serializer):
+    record_type = serializers.CharField(source="history_record_type")
+    transaction_id = serializers.IntegerField(
+        source="history_transaction_id",
+        allow_null=True,
+    )
+    audit_id = serializers.IntegerField(
+        source="history_audit_id",
+        allow_null=True,
+    )
+    product_id = serializers.IntegerField(source="history_product_id")
+    product_name = serializers.CharField(source="history_product_name")
+    transaction_type = serializers.CharField(
+        source="history_transaction_type",
+        allow_null=True,
+    )
+    quantity = serializers.IntegerField(
+        source="history_quantity",
+        allow_null=True,
+    )
+    previous_stock = serializers.IntegerField(
+        source="history_previous_stock",
+    )
+    new_stock = serializers.IntegerField(
+        source="history_new_stock",
+        allow_null=True,
+    )
+    actual_stock = serializers.IntegerField(
+        source="history_actual_stock",
+        allow_null=True,
+    )
+    difference = serializers.IntegerField(
+        source="history_difference",
+        allow_null=True,
+    )
+    stock_unit = serializers.CharField(
+        source="history_stock_unit",
+        allow_null=True,
+    )
+    actor_type = serializers.CharField(source="history_actor_type")
+    actor_id = serializers.IntegerField(
+        source="history_actor_id",
+        allow_null=True,
+    )
+    reason = serializers.CharField(source="history_reason")
+    timestamp = serializers.DateTimeField(source="history_timestamp")
+    verification_result = serializers.CharField(
+        source="history_verification_result",
+        allow_null=True,
+    )
+    source = serializers.CharField(
+        source="history_source",
+        allow_null=True,
+    )
+    reference_type = serializers.CharField(
+        source="history_reference_type",
+        allow_null=True,
+    )
+    reference_id = serializers.IntegerField(
+        source="history_reference_id",
+        allow_null=True,
+    )
+
+
 class ProductSerializer(StrictModelSerializer):
     category = serializers.PrimaryKeyRelatedField(
         queryset=Category.objects.filter(is_active=True)
@@ -341,6 +521,7 @@ class ProductSerializer(StrictModelSerializer):
                     )
                 }
             )
+
         if self.instance is None:
             has_measurement_data = any(
                 attrs.get(field_name) is not None
